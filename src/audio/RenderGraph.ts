@@ -1,5 +1,7 @@
 import type { AutomationPoint, RemixProject, StemTrack } from '../types/project';
+import { resolveKickSlots, resolveOneShotTrack } from '../store/useProjectStore';
 import type { AudioBufferCache } from './AudioBufferCache';
+import { scheduleOneShotTrack } from './OneShotEngine';
 import { scheduleBuiltinEvents } from './SynthPresets';
 import { getClipStretchDescriptor } from './TimeStretch';
 import { scheduleVocalChopTrack } from './VocalChopEngine';
@@ -219,10 +221,13 @@ export function scheduleProjectGraph(
   limiter.connect(masterGain);
   masterGain.connect(destinationNode ?? ctx.destination);
 
+  const oneShotTrack = resolveOneShotTrack(project.oneShotTrack);
+
   const anySolo =
     project.kickTrack.solo ||
     project.stemTracks.some((t) => t.solo) ||
-    project.vocalChopTrack.solo;
+    project.vocalChopTrack.solo ||
+    oneShotTrack.solo;
 
   const isTrackAudible = (muted: boolean, solo: boolean) => {
     if (anySolo) return solo;
@@ -332,13 +337,18 @@ export function scheduleProjectGraph(
     }
   }
 
-  // --- 3. Kick専用トラック ---
+  // --- 3. Kick専用トラック（複数WAVスロット＋ステップ別音量＋ロール対応） ---
   const kickTrack = project.kickTrack;
   if (isTrackAudible(kickTrack.muted, kickTrack.solo)) {
-    const tailBuffer = cache.getBuffer(kickTrack.kickFileId);
+    const resolvedSlots = resolveKickSlots(kickTrack);
+    const slotMap = new Map(resolvedSlots.map((slot) => [slot.id, slot]));
     const punchBuffer = cache.getBuffer(kickTrack.punchFileId);
 
-    if (tailBuffer) {
+    const hasAnyKickBuffer = resolvedSlots.some(
+      (slot) => slot.fileId && cache.getBuffer(slot.fileId)
+    );
+
+    if (hasAnyKickBuffer) {
       const kickBus = ctx.createGain();
       kickBus.gain.value = kickTrack.volume;
       kickBus.connect(masterInput);
@@ -350,6 +360,11 @@ export function scheduleProjectGraph(
       for (let i = 0; i < sortedSteps.length; i++) {
         const step = sortedSteps[i];
         const nextStep = sortedSteps[i + 1];
+
+        const slot = slotMap.get(step.slotId ?? 'A') ?? slotMap.get('A');
+        const tailBuffer = cache.getBuffer(slot?.fileId ?? null);
+        if (!tailBuffer) continue;
+
         const when = baseTime + (step.beat - startBeat) * secPerBeat;
         const pitchRate = Math.pow(2, step.semitoneOffset / 12);
 
@@ -363,10 +378,19 @@ export function scheduleProjectGraph(
         const playDur = stopTime - when;
         if (playDur <= 0.002) continue;
 
+        const stepAmp = Math.max(0, step.velocity) * (slot?.gain ?? 1.0);
+        if (stepAmp <= 0.001) continue;
+
         const stepGain = ctx.createGain();
-        stepGain.gain.setValueAtTime(step.velocity, when);
+        const attackFade = Math.min(0.002, playDur * 0.15);
         const chokeFade = Math.min(0.005, playDur * 0.25);
-        stepGain.gain.setValueAtTime(step.velocity, stopTime - chokeFade);
+
+        stepGain.gain.setValueAtTime(0, when);
+        stepGain.gain.linearRampToValueAtTime(stepAmp, when + attackFade);
+        stepGain.gain.setValueAtTime(
+          stepAmp,
+          Math.max(when + attackFade, stopTime - chokeFade)
+        );
         stepGain.gain.linearRampToValueAtTime(0, stopTime);
         stepGain.connect(kickBus);
 
@@ -391,7 +415,7 @@ export function scheduleProjectGraph(
     }
   }
 
-  // --- 4. Builtin Synth / FX トラック ---
+  // --- 4. Builtin Synth / FX トラック（サブレーン別音量＆ミュート対応） ---
   const builtinTrack = project.builtinTrack;
   if (
     isTrackAudible(builtinTrack.muted, false) &&
@@ -419,7 +443,9 @@ export function scheduleProjectGraph(
       builtinDuckingNode,
       project.bpm,
       options,
-      sources
+      sources,
+      builtinTrack.laneVolumes,
+      builtinTrack.laneMuted
     );
   }
 
@@ -453,6 +479,38 @@ export function scheduleProjectGraph(
       project.bpm,
       options,
       vocalDuckingNode,
+      sources
+    );
+  }
+
+  // --- 6. One-Shot サンプラートラック（Step B） ---
+  if (
+    isTrackAudible(oneShotTrack.muted, oneShotTrack.solo) &&
+    oneShotTrack.events.length > 0
+  ) {
+    const oneShotVolumeNode = ctx.createGain();
+    oneShotVolumeNode.gain.value = oneShotTrack.volume;
+
+    const oneShotDuckingNode = ctx.createGain();
+    scheduleDuckingEnvelope(
+      oneShotDuckingNode.gain,
+      activeKickBeats,
+      oneShotTrack.duckingAmount,
+      0.55,
+      secPerBeat,
+      options
+    );
+
+    oneShotDuckingNode.connect(oneShotVolumeNode);
+    oneShotVolumeNode.connect(masterInput);
+
+    scheduleOneShotTrack(
+      ctx,
+      oneShotTrack,
+      oneShotDuckingNode,
+      project.bpm,
+      cache,
+      options,
       sources
     );
   }

@@ -1,18 +1,86 @@
-import { getClipSourceSpeed } from '../audio/TimeStretch';
 import { create } from 'zustand';
 import { temporal } from 'zundo';
+import { getClipSourceSpeed } from '../audio/TimeStretch';
 import type {
   AudioClip,
   AutomationPoint,
   BuiltinEvent,
+  BuiltinEventType,
+  KickSlot,
   KickStep,
+  KickTrack,
   MasterSettings,
+  OneShotEvent,
+  OneShotSample,
+  OneShotTrack,
   RemixProject,
   StemTrack,
   VocalChopStep,
   VocalChopTrack,
   VocalSlice,
 } from '../types/project';
+
+export const DEFAULT_KICK_SLOTS: readonly KickSlot[] = [
+  { id: 'A', label: 'Kick A', color: '#f59e0b', fileId: null, gain: 1.0 },
+  { id: 'B', label: 'Kick B', color: '#ec4899', fileId: null, gain: 1.0 },
+  { id: 'C', label: 'Kick C', color: '#38bdf8', fileId: null, gain: 1.0 },
+  { id: 'D', label: 'Kick D', color: '#a855f7', fileId: null, gain: 1.0 },
+];
+
+export const ONE_SHOT_COLOR_PALETTE = [
+  '#2dd4bf', // teal
+  '#fb7185', // rose
+  '#60a5fa', // blue
+  '#facc15', // yellow
+  '#c084fc', // purple
+  '#4ade80', // green
+  '#fb923c', // orange
+  '#f472b6', // pink
+] as const;
+
+export function resolveKickSlots(kickTrack: KickTrack): KickSlot[] {
+  const existing = kickTrack.slots ?? [];
+  return DEFAULT_KICK_SLOTS.map((def) => {
+    const found = existing.find((s) => s.id === def.id);
+    if (found) {
+      return {
+        ...def,
+        ...found,
+        fileId:
+          def.id === 'A'
+            ? (found.fileId ?? kickTrack.kickFileId)
+            : found.fileId,
+      };
+    }
+    return {
+      ...def,
+      fileId: def.id === 'A' ? kickTrack.kickFileId : null,
+    };
+  });
+}
+
+export function createInitialOneShotTrack(): OneShotTrack {
+  return {
+    volume: 1.0,
+    muted: false,
+    solo: false,
+    duckingAmount: 0.25,
+    samples: [],
+    events: [],
+  };
+}
+
+export function resolveOneShotTrack(track?: OneShotTrack): OneShotTrack {
+  if (!track) return createInitialOneShotTrack();
+  return {
+    volume: track.volume ?? 1.0,
+    muted: Boolean(track.muted),
+    solo: Boolean(track.solo),
+    duckingAmount: track.duckingAmount ?? 0.25,
+    samples: Array.isArray(track.samples) ? track.samples : [],
+    events: Array.isArray(track.events) ? track.events : [],
+  };
+}
 
 const sliceIndexFromId = (id: string): number => {
   const num = Number.parseInt(id.replace(/^S/i, ''), 10);
@@ -21,6 +89,8 @@ const sliceIndexFromId = (id: string): number => {
 
 const quantizeSixteenthBeat = (beat: number): number =>
   Math.round(beat * 4) / 4;
+
+const roundBeat3 = (beat: number): number => Math.round(beat * 1000) / 1000;
 
 export const createInitialProject = (): RemixProject => ({
   version: 1,
@@ -63,6 +133,7 @@ export const createInitialProject = (): RemixProject => ({
   kickTrack: {
     kickFileId: null,
     punchFileId: null,
+    slots: DEFAULT_KICK_SLOTS.map((s) => ({ ...s })),
     volume: 1.0,
     muted: false,
     solo: false,
@@ -70,12 +141,21 @@ export const createInitialProject = (): RemixProject => ({
       beat: i,
       semitoneOffset: 0,
       velocity: 1.0,
+      slotId: 'A',
     })),
   },
   builtinTrack: {
     volume: 0.85,
     muted: false,
     duckingAmount: 0.7,
+    laneVolumes: {
+      'riser-noise': 1.0,
+      impact: 1.0,
+      'snare-buildup': 1.0,
+      'offbeat-hat': 1.0,
+      'supersaw-chords': 1.0,
+    },
+    laneMuted: {},
     events: [],
   },
   vocalChopTrack: {
@@ -89,6 +169,7 @@ export const createInitialProject = (): RemixProject => ({
     slices: [],
     steps: [],
   },
+  oneShotTrack: createInitialOneShotTrack(),
   master: {
     volume: 1.0,
     clipperDrive: 1.4,
@@ -115,22 +196,37 @@ interface ProjectStoreState {
   duplicateClip: (trackId: string, clipId: string) => string | null;
   // Kickトラック操作
   setKickFile: (fileId: string | null, isPunch?: boolean) => void;
+  setKickSlotFile: (slotId: string, fileId: string | null) => void;
+  updateKickSlot: (slotId: string, patch: Partial<KickSlot>) => void;
   updateKickTrack: (patch: Partial<RemixProject['kickTrack']>) => void;
-  toggleKickStep: (beat: number) => void;
+  toggleKickStep: (beat: number, slotId?: string) => void;
   setKickStepPitch: (beat: number, semitoneOffset: number) => void;
+  setKickStepVelocity: (beat: number, velocity: number) => void;
+  setKickStepSlot: (beat: number, slotId: string) => void;
+  setKickSlotInRange: (startBeat: number, endBeat: number, slotId: string) => void;
+  insertKickRoll: (options: {
+    startBeat: number;
+    durationBeats: number;
+    division: 8 | 16 | 32;
+    slotId: string;
+    pitchRiseSemitones: number;
+    crescendo: boolean;
+  }) => void;
   setKickSteps: (steps: KickStep[]) => void;
   pasteKickPattern: (
     targetStartBeat: number,
     patternBeats: number,
     relativeSteps: KickStep[]
   ) => void;
-  // Builtin Synth / FX トラック操作 (Phase 3)
+  // Builtin Synth / FX トラック操作
   updateBuiltinTrack: (patch: Partial<RemixProject['builtinTrack']>) => void;
+  setBuiltinLaneVolume: (type: BuiltinEventType, volume: number) => void;
+  toggleBuiltinLaneMute: (type: BuiltinEventType) => void;
   addBuiltinEvent: (event: BuiltinEvent) => void;
   updateBuiltinEvent: (eventId: string, patch: Partial<BuiltinEvent>) => void;
   removeBuiltinEvent: (eventId: string) => void;
   duplicateBuiltinEvent: (eventId: string) => string | null;
-  // Vocal Chop トラック操作 (Phase 4)
+  // Vocal Chop トラック操作
   updateVocalChopTrack: (patch: Partial<VocalChopTrack>) => void;
   upsertVocalSlice: (slice: VocalSlice) => void;
   updateVocalSlice: (sliceId: string, patch: Partial<VocalSlice>) => void;
@@ -145,6 +241,15 @@ interface ProjectStoreState {
     patternBeats: number,
     relativeSteps: VocalChopStep[]
   ) => void;
+  // One-Shot サンプラートラック操作（Step B 新設）
+  updateOneShotTrack: (patch: Partial<OneShotTrack>) => void;
+  addOneShotSample: (sample: OneShotSample) => void;
+  updateOneShotSample: (sampleId: string, patch: Partial<OneShotSample>) => void;
+  removeOneShotSample: (sampleId: string) => void;
+  addOneShotEvent: (event: OneShotEvent) => void;
+  updateOneShotEvent: (eventId: string, patch: Partial<OneShotEvent>) => void;
+  removeOneShotEvent: (eventId: string) => void;
+  duplicateOneShotEvent: (eventId: string, offsetBeats?: number) => string | null;
 }
 
 export const useProjectStore = create<ProjectStoreState>()(
@@ -191,7 +296,17 @@ export const useProjectStore = create<ProjectStoreState>()(
           },
         })),
 
-      loadProject: (project) => set({ project }),
+      loadProject: (project) =>
+        set({
+          project: {
+            ...project,
+            kickTrack: {
+              ...project.kickTrack,
+              slots: resolveKickSlots(project.kickTrack),
+            },
+            oneShotTrack: resolveOneShotTrack(project.oneShotTrack),
+          },
+        }),
 
       resetProject: () => set({ project: createInitialProject() }),
 
@@ -264,7 +379,6 @@ export const useProjectStore = create<ProjectStoreState>()(
           },
         })),
 
-      // splitClip 内の該当行を差し替え
       splitClip: (trackId, clipId, splitBeat) => {
         const state = get();
         const track = state.project.stemTracks.find((t) => t.id === trackId);
@@ -343,16 +457,73 @@ export const useProjectStore = create<ProjectStoreState>()(
         return copy.id;
       },
 
+      // --- Kickトラック操作 ---
       setKickFile: (fileId, isPunch = false) =>
-        set((state) => ({
-          project: {
-            ...state.project,
-            kickTrack: {
-              ...state.project.kickTrack,
-              ...(isPunch ? { punchFileId: fileId } : { kickFileId: fileId }),
+        set((state) => {
+          if (isPunch) {
+            return {
+              project: {
+                ...state.project,
+                kickTrack: {
+                  ...state.project.kickTrack,
+                  punchFileId: fileId,
+                },
+              },
+            };
+          }
+          const slots = resolveKickSlots(state.project.kickTrack).map((s) =>
+            s.id === 'A' ? { ...s, fileId } : s
+          );
+          return {
+            project: {
+              ...state.project,
+              kickTrack: {
+                ...state.project.kickTrack,
+                kickFileId: fileId,
+                slots,
+              },
             },
-          },
-        })),
+          };
+        }),
+
+      setKickSlotFile: (slotId, fileId) =>
+        set((state) => {
+          const slots = resolveKickSlots(state.project.kickTrack).map((s) =>
+            s.id === slotId ? { ...s, fileId } : s
+          );
+          return {
+            project: {
+              ...state.project,
+              kickTrack: {
+                ...state.project.kickTrack,
+                kickFileId:
+                  slotId === 'A' ? fileId : state.project.kickTrack.kickFileId,
+                slots,
+              },
+            },
+          };
+        }),
+
+      updateKickSlot: (slotId, patch) =>
+        set((state) => {
+          const slots = resolveKickSlots(state.project.kickTrack).map((s) => {
+            if (s.id !== slotId) return s;
+            return {
+              ...s,
+              ...patch,
+              gain: Math.max(0, Math.min(1.5, patch.gain ?? s.gain)),
+            };
+          });
+          return {
+            project: {
+              ...state.project,
+              kickTrack: {
+                ...state.project.kickTrack,
+                slots,
+              },
+            },
+          };
+        }),
 
       updateKickTrack: (patch) =>
         set((state) => ({
@@ -362,18 +533,19 @@ export const useProjectStore = create<ProjectStoreState>()(
           },
         })),
 
-      toggleKickStep: (beat) =>
+      toggleKickStep: (beat, slotId = 'A') =>
         set((state) => {
+          const qBeat = roundBeat3(beat);
           const exists = state.project.kickTrack.steps.some(
-            (s) => Math.abs(s.beat - beat) < 0.001
+            (s) => Math.abs(s.beat - qBeat) < 0.001
           );
           const steps = exists
             ? state.project.kickTrack.steps.filter(
-                (s) => Math.abs(s.beat - beat) >= 0.001
+                (s) => Math.abs(s.beat - qBeat) >= 0.001
               )
             : [
                 ...state.project.kickTrack.steps,
-                { beat, semitoneOffset: 0, velocity: 1.0 },
+                { beat: qBeat, semitoneOffset: 0, velocity: 1.0, slotId },
               ].sort((a, b) => a.beat - b.beat);
 
           return {
@@ -402,6 +574,101 @@ export const useProjectStore = create<ProjectStoreState>()(
           };
         }),
 
+      setKickStepVelocity: (beat, velocity) =>
+        set((state) => {
+          const clamped = Math.max(0.05, Math.min(1.0, Math.round(velocity * 100) / 100));
+          return {
+            project: {
+              ...state.project,
+              kickTrack: {
+                ...state.project.kickTrack,
+                steps: state.project.kickTrack.steps.map((s) =>
+                  Math.abs(s.beat - beat) < 0.001 ? { ...s, velocity: clamped } : s
+                ),
+              },
+            },
+          };
+        }),
+
+      setKickStepSlot: (beat, slotId) =>
+        set((state) => ({
+          project: {
+            ...state.project,
+            kickTrack: {
+              ...state.project.kickTrack,
+              steps: state.project.kickTrack.steps.map((s) =>
+                Math.abs(s.beat - beat) < 0.001 ? { ...s, slotId } : s
+              ),
+            },
+          },
+        })),
+
+      setKickSlotInRange: (startBeat, endBeat, slotId) =>
+        set((state) => ({
+          project: {
+            ...state.project,
+            kickTrack: {
+              ...state.project.kickTrack,
+              steps: state.project.kickTrack.steps.map((s) =>
+                s.beat >= startBeat - 0.001 && s.beat < endBeat - 0.001
+                  ? { ...s, slotId }
+                  : s
+              ),
+            },
+          },
+        })),
+
+      insertKickRoll: ({
+        startBeat,
+        durationBeats,
+        division,
+        slotId,
+        pitchRiseSemitones,
+        crescendo,
+      }) =>
+        set((state) => {
+          const maxBeats = state.project.totalBars * 4;
+          const clampedStart = Math.max(0, Math.min(maxBeats - 0.25, roundBeat3(startBeat)));
+          const endBeat = Math.min(maxBeats, roundBeat3(clampedStart + durationBeats));
+          const stepBeats = 4 / division;
+
+          const preserved = state.project.kickTrack.steps.filter(
+            (s) => s.beat < clampedStart - 0.001 || s.beat >= endBeat - 0.001
+          );
+
+          const generated: KickStep[] = [];
+          const count = Math.max(1, Math.round((endBeat - clampedStart) / stepBeats));
+          for (let i = 0; i < count; i++) {
+            const b = roundBeat3(clampedStart + i * stepBeats);
+            if (b >= endBeat - 0.001 || b >= maxBeats) break;
+            const progress = count > 1 ? i / (count - 1) : 1;
+            const semitoneOffset = Math.max(
+              -12,
+              Math.min(12, Math.round(pitchRiseSemitones * progress))
+            );
+            const velocity = crescendo
+              ? Math.round((0.35 + 0.65 * progress) * 100) / 100
+              : 1.0;
+
+            generated.push({
+              beat: b,
+              semitoneOffset,
+              velocity,
+              slotId,
+            });
+          }
+
+          return {
+            project: {
+              ...state.project,
+              kickTrack: {
+                ...state.project.kickTrack,
+                steps: [...preserved, ...generated].sort((a, b) => a.beat - b.beat),
+              },
+            },
+          };
+        }),
+
       setKickSteps: (steps) =>
         set((state) => ({
           project: {
@@ -424,7 +691,7 @@ export const useProjectStore = create<ProjectStoreState>()(
           const pasted: KickStep[] = relativeSteps
             .map((s) => ({
               ...s,
-              beat: Math.round((targetStartBeat + s.beat) * 1000) / 1000,
+              beat: roundBeat3(targetStartBeat + s.beat),
             }))
             .filter((s) => s.beat >= 0 && s.beat < maxBeats);
 
@@ -439,6 +706,7 @@ export const useProjectStore = create<ProjectStoreState>()(
           };
         }),
 
+      // --- Builtin Synth / FX トラック操作 ---
       updateBuiltinTrack: (patch) =>
         set((state) => ({
           project: {
@@ -449,6 +717,37 @@ export const useProjectStore = create<ProjectStoreState>()(
             },
           },
         })),
+
+      setBuiltinLaneVolume: (type, volume) =>
+        set((state) => ({
+          project: {
+            ...state.project,
+            builtinTrack: {
+              ...state.project.builtinTrack,
+              laneVolumes: {
+                ...(state.project.builtinTrack.laneVolumes ?? {}),
+                [type]: Math.max(0, Math.min(1.5, volume)),
+              },
+            },
+          },
+        })),
+
+      toggleBuiltinLaneMute: (type) =>
+        set((state) => {
+          const prevMuted = Boolean(state.project.builtinTrack.laneMuted?.[type]);
+          return {
+            project: {
+              ...state.project,
+              builtinTrack: {
+                ...state.project.builtinTrack,
+                laneMuted: {
+                  ...(state.project.builtinTrack.laneMuted ?? {}),
+                  [type]: !prevMuted,
+                },
+              },
+            },
+          };
+        }),
 
       addBuiltinEvent: (event) =>
         set((state) => ({
@@ -536,7 +835,7 @@ export const useProjectStore = create<ProjectStoreState>()(
         return copy.id;
       },
 
-      // --- Phase 4: Vocal Chop Track ---
+      // --- Vocal Chop Track ---
       updateVocalChopTrack: (patch) =>
         set((state) => ({
           project: {
@@ -773,6 +1072,185 @@ export const useProjectStore = create<ProjectStoreState>()(
             },
           };
         }),
+
+      // --- One-Shot サンプラートラック操作（Step B） ---
+      updateOneShotTrack: (patch) =>
+        set((state) => {
+          const current = resolveOneShotTrack(state.project.oneShotTrack);
+          return {
+            project: {
+              ...state.project,
+              oneShotTrack: {
+                ...current,
+                ...patch,
+                volume: Math.max(0, Math.min(1.5, patch.volume ?? current.volume)),
+                duckingAmount: Math.max(
+                  0,
+                  Math.min(1, patch.duckingAmount ?? current.duckingAmount)
+                ),
+              },
+            },
+          };
+        }),
+
+      addOneShotSample: (sample) =>
+        set((state) => {
+          const current = resolveOneShotTrack(state.project.oneShotTrack);
+          return {
+            project: {
+              ...state.project,
+              oneShotTrack: {
+                ...current,
+                samples: [...current.samples, sample],
+              },
+            },
+          };
+        }),
+
+      updateOneShotSample: (sampleId, patch) =>
+        set((state) => {
+          const current = resolveOneShotTrack(state.project.oneShotTrack);
+          return {
+            project: {
+              ...state.project,
+              oneShotTrack: {
+                ...current,
+                samples: current.samples.map((s) =>
+                  s.id === sampleId
+                    ? {
+                        ...s,
+                        ...patch,
+                        gain: Math.max(0, Math.min(1.5, patch.gain ?? s.gain)),
+                      }
+                    : s
+                ),
+              },
+            },
+          };
+        }),
+
+      removeOneShotSample: (sampleId) =>
+        set((state) => {
+          const current = resolveOneShotTrack(state.project.oneShotTrack);
+          return {
+            project: {
+              ...state.project,
+              oneShotTrack: {
+                ...current,
+                samples: current.samples.filter((s) => s.id !== sampleId),
+                events: current.events.filter((ev) => ev.sampleId !== sampleId),
+              },
+            },
+          };
+        }),
+
+      addOneShotEvent: (event) =>
+        set((state) => {
+          const current = resolveOneShotTrack(state.project.oneShotTrack);
+          const maxBeats = state.project.totalBars * 4;
+          const clampedBeat = Math.max(
+            0,
+            Math.min(maxBeats - 0.25, roundBeat3(event.beat))
+          );
+          const normalized: OneShotEvent = {
+            ...event,
+            beat: clampedBeat,
+            volume: Math.max(0, Math.min(1.5, event.volume)),
+            semitoneOffset: Math.max(
+              -12,
+              Math.min(12, Math.round(event.semitoneOffset))
+            ),
+          };
+          return {
+            project: {
+              ...state.project,
+              oneShotTrack: {
+                ...current,
+                events: [...current.events, normalized].sort((a, b) => a.beat - b.beat),
+              },
+            },
+          };
+        }),
+
+      updateOneShotEvent: (eventId, patch) =>
+        set((state) => {
+          const current = resolveOneShotTrack(state.project.oneShotTrack);
+          const maxBeats = state.project.totalBars * 4;
+          return {
+            project: {
+              ...state.project,
+              oneShotTrack: {
+                ...current,
+                events: current.events
+                  .map((ev) => {
+                    if (ev.id !== eventId) return ev;
+                    const nextBeat = Math.max(
+                      0,
+                      Math.min(maxBeats - 0.25, roundBeat3(patch.beat ?? ev.beat))
+                    );
+                    return {
+                      ...ev,
+                      ...patch,
+                      beat: nextBeat,
+                      volume: Math.max(0, Math.min(1.5, patch.volume ?? ev.volume)),
+                      semitoneOffset: Math.max(
+                        -12,
+                        Math.min(
+                          12,
+                          Math.round(patch.semitoneOffset ?? ev.semitoneOffset)
+                        )
+                      ),
+                    };
+                  })
+                  .sort((a, b) => a.beat - b.beat),
+              },
+            },
+          };
+        }),
+
+      removeOneShotEvent: (eventId) =>
+        set((state) => {
+          const current = resolveOneShotTrack(state.project.oneShotTrack);
+          return {
+            project: {
+              ...state.project,
+              oneShotTrack: {
+                ...current,
+                events: current.events.filter((ev) => ev.id !== eventId),
+              },
+            },
+          };
+        }),
+
+      duplicateOneShotEvent: (eventId, offsetBeats = 1) => {
+        const state = get();
+        const current = resolveOneShotTrack(state.project.oneShotTrack);
+        const ev = current.events.find((e) => e.id === eventId);
+        if (!ev) return null;
+
+        const maxBeats = state.project.totalBars * 4;
+        const nextBeat = Math.min(maxBeats - 0.25, roundBeat3(ev.beat + offsetBeats));
+        const copy: OneShotEvent = {
+          ...ev,
+          id: crypto.randomUUID(),
+          beat: nextBeat,
+        };
+
+        set((curr) => {
+          const latest = resolveOneShotTrack(curr.project.oneShotTrack);
+          return {
+            project: {
+              ...curr.project,
+              oneShotTrack: {
+                ...latest,
+                events: [...latest.events, copy].sort((a, b) => a.beat - b.beat),
+              },
+            },
+          };
+        });
+
+        return copy.id;
+      },
     }),
     {
       limit: 50,

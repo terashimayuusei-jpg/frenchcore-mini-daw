@@ -6,11 +6,13 @@ import {
   CHORD_PROGRESSIONS,
   computeSnareRollHits,
   getChordProgressionById,
+  getHatPresetById,
+  HAT_PRESETS,
   midiToNoteName,
   resolveProgressionChords,
 } from '../audio/SynthPresets';
 import { TIMELINE_HEADER_WIDTH } from './TimelineCanvas';
-import type { BuiltinEvent, BuiltinEventType } from '../types/project';
+import type { BuiltinEvent, BuiltinEventType, HatPresetType } from '../types/project';
 
 const LANE_HEIGHT = 32;
 const TOTAL_CANVAS_HEIGHT = LANE_HEIGHT * BUILTIN_PRESET_META.length; // 160px
@@ -78,6 +80,8 @@ export const SynthPresetPanel: React.FC<SynthPresetPanelProps> = ({
 }) => {
   const project = useProjectStore((s) => s.project);
   const updateBuiltinTrack = useProjectStore((s) => s.updateBuiltinTrack);
+  const setBuiltinLaneVolume = useProjectStore((s) => s.setBuiltinLaneVolume);
+  const toggleBuiltinLaneMute = useProjectStore((s) => s.toggleBuiltinLaneMute);
   const addBuiltinEvent = useProjectStore((s) => s.addBuiltinEvent);
   const updateBuiltinEvent = useProjectStore((s) => s.updateBuiltinEvent);
   const removeBuiltinEvent = useProjectStore((s) => s.removeBuiltinEvent);
@@ -86,8 +90,9 @@ export const SynthPresetPanel: React.FC<SynthPresetPanelProps> = ({
   const [selectedEventId, setSelectedEventId] = useState<string | null>(null);
   const [snapBeats, setSnapBeats] = useState<number>(1);
   const [defaultProgressionId, setDefaultProgressionId] = useState<string>('frenchcore-minor');
-  const [defaultKeyRoot, setDefaultKeyRoot] = useState<number>(53); // F3
+  const [defaultKeyRoot, setDefaultKeyRoot] = useState<number>(53);
   const [defaultScale, setDefaultScale] = useState<'major' | 'minor'>('minor');
+  const [defaultHatPreset, setDefaultHatPreset] = useState<HatPresetType>('909-open');
   const [viewportWidth, setViewportWidth] = useState<number>(800);
   const [cursorStyle, setCursorStyle] = useState<string>('default');
   const [renderTick, setRenderTick] = useState<number>(0);
@@ -105,7 +110,6 @@ export const SynthPresetPanel: React.FC<SynthPresetPanelProps> = ({
     [builtinTrack.events, selectedEventId]
   );
 
-  // ビューポート幅の追従
   useEffect(() => {
     const el = viewportRef.current;
     if (!el) return;
@@ -118,7 +122,6 @@ export const SynthPresetPanel: React.FC<SynthPresetPanelProps> = ({
     return () => observer.disconnect();
   }, []);
 
-  // 再生ヘッド位置または指定拍にプリセットをワンクリック追加
   const handleAddPreset = useCallback(
     (type: BuiltinEventType, explicitBeat?: number) => {
       const meta = BUILTIN_PRESET_META.find((m) => m.type === type)!;
@@ -131,6 +134,9 @@ export const SynthPresetPanel: React.FC<SynthPresetPanelProps> = ({
       if (type === 'snare-buildup') {
         params.maxDivision = 32;
         params.pitchRiseSemitones = 12;
+      } else if (type === 'offbeat-hat') {
+        params.hatPreset = defaultHatPreset;
+        params.hatDecay = 1.0;
       } else if (type === 'supersaw-chords') {
         params.progressionId = defaultProgressionId;
         params.keyRoot = defaultKeyRoot;
@@ -155,6 +161,7 @@ export const SynthPresetPanel: React.FC<SynthPresetPanelProps> = ({
     [
       snapBeats,
       totalBeats,
+      defaultHatPreset,
       defaultProgressionId,
       defaultKeyRoot,
       defaultScale,
@@ -179,7 +186,6 @@ export const SynthPresetPanel: React.FC<SynthPresetPanelProps> = ({
     onStatusMessage('内蔵シンセイベントを削除しました。');
   }, [selectedEvent, removeBuiltinEvent, onStatusMessage]);
 
-  // 選択イベントのショートカット（Delete / Ctrl+D）
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
@@ -210,7 +216,7 @@ export const SynthPresetPanel: React.FC<SynthPresetPanelProps> = ({
     return ev;
   }, []);
 
-  // --- ベースCanvas描画（5サブレーン＋各プリセットの視覚表現） ---
+  // --- ベースCanvas描画 ---
   useEffect(() => {
     const canvas = baseCanvasRef.current;
     if (!canvas) return;
@@ -232,7 +238,6 @@ export const SynthPresetPanel: React.FC<SynthPresetPanelProps> = ({
     );
     const beatToX = (b: number) => b * pixelsPerBeat - scrollLeft;
 
-    // 1. サブレーン背景＆交互小節シェーディング
     for (let i = 0; i < BUILTIN_PRESET_META.length; i++) {
       const y = i * LANE_HEIGHT;
       ctx.fillStyle = i % 2 === 0 ? '#111115' : '#0d0d11';
@@ -248,7 +253,6 @@ export const SynthPresetPanel: React.FC<SynthPresetPanelProps> = ({
       }
     }
 
-    // ループ範囲ハイライト
     if (project.loopEnabled && project.loopEndBeat > project.loopStartBeat) {
       const lx1 = beatToX(project.loopStartBeat);
       const lx2 = beatToX(project.loopEndBeat);
@@ -256,7 +260,6 @@ export const SynthPresetPanel: React.FC<SynthPresetPanelProps> = ({
       ctx.fillRect(lx1, 0, lx2 - lx1, TOTAL_CANVAS_HEIGHT);
     }
 
-    // 縦グリッド線
     for (let beat = visibleStartBeat; beat <= visibleEndBeat; beat++) {
       const x = Math.round(beatToX(beat)) + 0.5;
       const isBar = beat % 4 === 0;
@@ -268,7 +271,6 @@ export const SynthPresetPanel: React.FC<SynthPresetPanelProps> = ({
       ctx.stroke();
     }
 
-    // 横サブレーン区切り線
     for (let i = 1; i < BUILTIN_PRESET_META.length; i++) {
       const y = i * LANE_HEIGHT + 0.5;
       ctx.beginPath();
@@ -279,7 +281,6 @@ export const SynthPresetPanel: React.FC<SynthPresetPanelProps> = ({
       ctx.stroke();
     }
 
-    // 2. イベントブロック描画
     for (const rawEv of builtinTrack.events) {
       const ev = getDisplayEvent(rawEv);
       const laneIdx = LANE_INDEX_BY_TYPE[ev.type];
@@ -291,18 +292,18 @@ export const SynthPresetPanel: React.FC<SynthPresetPanelProps> = ({
       const y = laneIdx * LANE_HEIGHT + 3;
       const h = LANE_HEIGHT - 6;
       const isSelected = ev.id === selectedEventId;
-      const baseColor = builtinTrack.muted ? '#71717a' : meta.color;
+      const isLaneMuted =
+        builtinTrack.muted || Boolean(builtinTrack.laneMuted?.[ev.type]);
+      const baseColor = isLaneMuted ? '#71717a' : meta.color;
 
       ctx.save();
       ctx.beginPath();
       ctx.roundRect(x, y, w, h, 4);
       ctx.clip();
 
-      // ブロック背景
-      ctx.fillStyle = builtinTrack.muted ? 'rgba(63,63,70,0.45)' : `${baseColor}2b`;
+      ctx.fillStyle = isLaneMuted ? 'rgba(63,63,70,0.45)' : `${baseColor}2b`;
       ctx.fillRect(x, y, w, h);
 
-      // プリセット別のミニ波形/パターン視覚ガイド
       if (ev.type === 'riser-noise') {
         ctx.beginPath();
         ctx.moveTo(x, y + h);
@@ -366,27 +367,26 @@ export const SynthPresetPanel: React.FC<SynthPresetPanelProps> = ({
         });
       }
 
-      // Supersaw以外のラベル表示
       if (ev.type !== 'supersaw-chords' && w >= 36) {
         ctx.fillStyle = '#f4f4f5';
         ctx.font = 'bold 10px ui-monospace, SFMono-Regular, Menlo, monospace';
-        const suffix =
-          ev.type === 'snare-buildup'
-            ? ` (1/${ev.params.maxDivision ?? 32})`
-            : '';
+        let suffix = '';
+        if (ev.type === 'snare-buildup') {
+          suffix = ` (1/${ev.params.maxDivision ?? 32})`;
+        } else if (ev.type === 'offbeat-hat') {
+          suffix = ` [${getHatPresetById(ev.params.hatPreset).shortLabel}]`;
+        }
         ctx.fillText(`${meta.shortLabel}${suffix}`, Math.max(x + 5, 4), y + 16);
       }
 
       ctx.restore();
 
-      // 外枠
       ctx.beginPath();
       ctx.roundRect(x + 0.5, y + 0.5, w - 1, h - 1, 4);
       ctx.strokeStyle = isSelected ? '#ffffff' : baseColor;
       ctx.lineWidth = isSelected ? 2 : 1;
       ctx.stroke();
 
-      // 選択時リサイズハンドル
       if (isSelected && w >= 18) {
         ctx.fillStyle = 'rgba(255,255,255,0.9)';
         ctx.fillRect(x + 2, y + 5, 2.5, h - 10);
@@ -399,6 +399,7 @@ export const SynthPresetPanel: React.FC<SynthPresetPanelProps> = ({
     project.loopEndBeat,
     builtinTrack.events,
     builtinTrack.muted,
+    builtinTrack.laneMuted,
     viewportWidth,
     pixelsPerBeat,
     scrollLeft,
@@ -408,7 +409,6 @@ export const SynthPresetPanel: React.FC<SynthPresetPanelProps> = ({
     getDisplayEvent,
   ]);
 
-  // --- オーバーレイCanvas：60fps赤線再生ヘッド ---
   useEffect(() => {
     const canvas = playheadCanvasRef.current;
     if (!canvas) return;
@@ -585,7 +585,6 @@ export const SynthPresetPanel: React.FC<SynthPresetPanelProps> = ({
     setRenderTick((t) => t + 1);
   };
 
-  // 空き領域のダブルクリックでそのレーンのプリセットを直接配置
   const handleDoubleClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
     const { x, beat, laneIdx } = getPointerCoords(e);
     if (hitTestEvent(x, laneIdx)) return;
@@ -609,7 +608,6 @@ export const SynthPresetPanel: React.FC<SynthPresetPanelProps> = ({
     }
   };
 
-  // 選択中Supersawイベントの4コード名プレビュー
   const selectedChordsPreview = useMemo(() => {
     if (!selectedEvent || selectedEvent.type !== 'supersaw-chords') return null;
     return resolveProgressionChords(
@@ -621,7 +619,7 @@ export const SynthPresetPanel: React.FC<SynthPresetPanelProps> = ({
 
   return (
     <section className="bg-neutral-900 border border-neutral-800 rounded-xl overflow-hidden">
-      {/* 上部バー：再生ヘッド位置へのワンクリック追加パネル */}
+      {/* 上部バー：ワンクリック追加＆既定設定 */}
       <div className="px-3 py-2 bg-neutral-900 border-b border-neutral-800 flex flex-wrap items-center justify-between gap-2 text-xs">
         <div className="flex flex-wrap items-center gap-1.5">
           <span className="font-mono font-bold text-[11px] text-violet-300 mr-1">
@@ -643,8 +641,23 @@ export const SynthPresetPanel: React.FC<SynthPresetPanelProps> = ({
           ))}
         </div>
 
-        {/* 右側：新規コード進行デフォルト選択＆スナップ */}
         <div className="flex flex-wrap items-center gap-2">
+          <div className="flex items-center gap-1 bg-neutral-950 border border-neutral-800 rounded px-1.5 py-0.5 text-[11px]">
+            <span className="text-emerald-300 font-semibold">Hat</span>
+            <select
+              value={defaultHatPreset}
+              onChange={(e) => setDefaultHatPreset(e.target.value as HatPresetType)}
+              className="bg-neutral-900 text-neutral-100 rounded px-1 py-0.5 border border-neutral-700 text-[11px]"
+              title="新規追加時のハイハット音色"
+            >
+              {HAT_PRESETS.map((hp) => (
+                <option key={hp.id} value={hp.id}>
+                  {hp.label}
+                </option>
+              ))}
+            </select>
+          </div>
+
           <div className="flex items-center gap-1 bg-neutral-950 border border-neutral-800 rounded px-1.5 py-0.5 text-[11px]">
             <span className="text-violet-300 font-semibold">Chord既定</span>
             <select
@@ -708,26 +721,27 @@ export const SynthPresetPanel: React.FC<SynthPresetPanelProps> = ({
         </div>
       </div>
 
-      {/* メイン領域：左トラックヘッダー(248px) ＋ 右5サブレーンCanvas */}
+      {/* メイン領域：左トラックヘッダー(248px: 全体 + サブレーン個別Vol/M) ＋ 右5サブレーンCanvas */}
       <div className="flex select-none">
         <div
           style={{ width: TIMELINE_HEADER_WIDTH, height: TOTAL_CANVAS_HEIGHT }}
           className="shrink-0 bg-neutral-900 border-r border-neutral-800 flex"
         >
-          {/* トラック共通コントロール */}
-          <div className="flex-1 px-2.5 py-2 flex flex-col justify-between border-r border-neutral-800/80 min-w-0">
+          {/* 左側：トラック全体（94px） */}
+          <div className="w-[94px] shrink-0 px-2 py-2 flex flex-col justify-between border-r border-neutral-800/80">
             <div className="flex items-center justify-between gap-1">
               <div className="min-w-0">
-                <div className="text-xs font-bold text-violet-300 truncate">
-                  Builtin Synth
+                <div className="text-[11px] font-bold text-violet-300 leading-tight">
+                  Synth
                 </div>
-                <div className="text-[10px] text-neutral-500 font-mono">
-                  {builtinTrack.events.length} events
+                <div className="text-[9px] text-neutral-500 font-mono">
+                  {builtinTrack.events.length} ev
                 </div>
               </div>
               <button
                 onClick={() => updateBuiltinTrack({ muted: !builtinTrack.muted })}
-                className={`w-6 h-6 text-[10px] rounded font-bold shrink-0 ${
+                title="Builtinトラック全体をミュート"
+                className={`w-5 h-5 text-[10px] rounded font-bold shrink-0 ${
                   builtinTrack.muted
                     ? 'bg-red-600 text-white'
                     : 'bg-neutral-800 text-neutral-400 hover:text-neutral-200'
@@ -737,9 +751,14 @@ export const SynthPresetPanel: React.FC<SynthPresetPanelProps> = ({
               </button>
             </div>
 
-            <div className="space-y-1.5 text-[10px] text-neutral-400">
-              <label className="flex items-center gap-1.5">
-                <span className="w-7">Vol</span>
+            <div className="space-y-1.5 text-[9px] text-neutral-400">
+              <label className="block space-y-0.5">
+                <div className="flex justify-between">
+                  <span>All</span>
+                  <span className="font-mono text-neutral-300">
+                    {Math.round(builtinTrack.volume * 100)}%
+                  </span>
+                </div>
                 <input
                   type="range"
                   min={0}
@@ -751,13 +770,15 @@ export const SynthPresetPanel: React.FC<SynthPresetPanelProps> = ({
                   }
                   className="w-full accent-violet-400"
                 />
-                <span className="font-mono w-7 text-right text-neutral-300">
-                  {Math.round(builtinTrack.volume * 100)}
-                </span>
               </label>
 
-              <label className="flex items-center gap-1.5">
-                <span className="w-7">Duck</span>
+              <label className="block space-y-0.5">
+                <div className="flex justify-between">
+                  <span>Duck</span>
+                  <span className="font-mono text-neutral-300">
+                    {Math.round(builtinTrack.duckingAmount * 100)}%
+                  </span>
+                </div>
                 <input
                   type="range"
                   min={0}
@@ -769,36 +790,69 @@ export const SynthPresetPanel: React.FC<SynthPresetPanelProps> = ({
                   }
                   className="w-full accent-pink-500"
                 />
-                <span className="font-mono w-7 text-right text-neutral-300">
-                  {Math.round(builtinTrack.duckingAmount * 100)}
-                </span>
               </label>
             </div>
 
-            <div className="text-[9px] text-neutral-500 leading-tight">
-              レーン内をダブルクリックで直接配置 / ドラッグで移動・伸縮
+            <div className="text-[8px] text-neutral-500 leading-tight">
+              Wクリックで直接配置
             </div>
           </div>
 
-          {/* 5サブレーン名（Canvas各行と高さ完全一致） */}
-          <div className="w-[74px] shrink-0 flex flex-col">
-            {BUILTIN_PRESET_META.map((meta, idx) => (
-              <div
-                key={meta.type}
-                style={{ height: LANE_HEIGHT }}
-                className={`px-1.5 flex items-center justify-between text-[10px] font-mono ${
-                  idx > 0 ? 'border-t border-neutral-800/80' : ''
-                }`}
-              >
-                <span className="flex items-center gap-1 truncate">
+          {/* 右側：5サブレーン個別音量＆ミュート（154px） */}
+          <div className="flex-1 flex flex-col min-w-0">
+            {BUILTIN_PRESET_META.map((meta, idx) => {
+              const laneVol = builtinTrack.laneVolumes?.[meta.type] ?? 1.0;
+              const laneMuted = Boolean(builtinTrack.laneMuted?.[meta.type]);
+              return (
+                <div
+                  key={meta.type}
+                  style={{ height: LANE_HEIGHT }}
+                  className={`px-1.5 flex items-center gap-1 text-[10px] ${
+                    idx > 0 ? 'border-t border-neutral-800/80' : ''
+                  }`}
+                >
                   <span
-                    className="w-2 h-2 rounded-full shrink-0"
-                    style={{ backgroundColor: meta.color }}
+                    className="w-1.5 h-1.5 rounded-full shrink-0"
+                    style={{ backgroundColor: laneMuted ? '#52525b' : meta.color }}
                   />
-                  <span className="text-neutral-300 truncate">{meta.shortLabel}</span>
-                </span>
-              </div>
-            ))}
+                  <span
+                    className={`w-[38px] shrink-0 font-mono text-[9px] truncate ${
+                      laneMuted ? 'text-neutral-600 line-through' : 'text-neutral-200'
+                    }`}
+                    title={meta.label}
+                  >
+                    {meta.shortLabel}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => toggleBuiltinLaneMute(meta.type)}
+                    title={`${meta.label} レーンをミュート`}
+                    className={`w-4 h-4 shrink-0 rounded text-[8px] font-bold ${
+                      laneMuted
+                        ? 'bg-red-600 text-white'
+                        : 'bg-neutral-800 text-neutral-400 hover:text-neutral-200'
+                    }`}
+                  >
+                    M
+                  </button>
+                  <input
+                    type="range"
+                    min={0}
+                    max={1.5}
+                    step={0.05}
+                    value={laneVol}
+                    onChange={(e) =>
+                      setBuiltinLaneVolume(meta.type, Number(e.target.value))
+                    }
+                    title={`${meta.label} 個別音量 (${Math.round(laneVol * 100)}%)`}
+                    className="flex-1 min-w-0 accent-emerald-400"
+                  />
+                  <span className="w-[24px] shrink-0 text-right font-mono text-[9px] text-neutral-400">
+                    {Math.round(laneVol * 100)}
+                  </span>
+                </div>
+              );
+            })}
           </div>
         </div>
 
@@ -837,7 +891,7 @@ export const SynthPresetPanel: React.FC<SynthPresetPanelProps> = ({
         {!selectedEvent ? (
           <div className="text-[11px] text-neutral-500 flex items-center justify-between">
             <span>
-              タイムライン上の内蔵シンセイベントをクリックすると、位置・長さ・音量・コード進行・ロール密度を編集できます。
+              タイムライン上の内蔵シンセイベントをクリックすると、音量・ハイハット音色・コード進行・ロール密度を編集できます。
             </span>
             <span className="font-mono text-[10px] hidden sm:inline">
               Alt押下でスナップ解除
@@ -910,7 +964,7 @@ export const SynthPresetPanel: React.FC<SynthPresetPanelProps> = ({
               </div>
 
               <label className="flex items-center gap-1.5">
-                <span className="text-neutral-400">Vol</span>
+                <span className="text-neutral-400">イベントVol</span>
                 <input
                   type="range"
                   min={0}
@@ -945,7 +999,63 @@ export const SynthPresetPanel: React.FC<SynthPresetPanelProps> = ({
               </div>
             </div>
 
-            {/* プリセット固有パラメータ行 */}
+            {/* Offbeat Hat 固有パラメータ行（音色4種＋Decay長さ） */}
+            {selectedEvent.type === 'offbeat-hat' && (
+              <div className="pt-1.5 border-t border-neutral-800/80 flex flex-wrap items-center gap-3">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-neutral-400">ハイハット音色</span>
+                  {HAT_PRESETS.map((hp) => {
+                    const active =
+                      (selectedEvent.params.hatPreset ?? '909-open') === hp.id;
+                    return (
+                      <button
+                        key={hp.id}
+                        type="button"
+                        onClick={() =>
+                          updateBuiltinEvent(selectedEvent.id, {
+                            params: { hatPreset: hp.id },
+                          })
+                        }
+                        title={hp.description}
+                        className={`px-2 py-0.5 rounded text-[11px] font-semibold border transition-colors ${
+                          active
+                            ? 'bg-emerald-500 border-emerald-400 text-neutral-950 font-bold'
+                            : 'bg-neutral-900 border-neutral-700 text-neutral-300 hover:border-neutral-500'
+                        }`}
+                      >
+                        {hp.label}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <label className="flex items-center gap-2">
+                  <span className="text-neutral-400">長さ (Decay)</span>
+                  <input
+                    type="range"
+                    min={0.4}
+                    max={1.8}
+                    step={0.05}
+                    value={selectedEvent.params.hatDecay ?? 1.0}
+                    onChange={(e) =>
+                      updateBuiltinEvent(selectedEvent.id, {
+                        params: { hatDecay: Number(e.target.value) },
+                      })
+                    }
+                    className="w-24 accent-emerald-400"
+                  />
+                  <span className="font-mono text-emerald-300 w-9">
+                    {(selectedEvent.params.hatDecay ?? 1.0).toFixed(2)}x
+                  </span>
+                </label>
+
+                <span className="text-[11px] text-neutral-500 ml-auto">
+                  {getHatPresetById(selectedEvent.params.hatPreset).description}
+                </span>
+              </div>
+            )}
+
+            {/* Supersaw Chords 固有パラメータ行 */}
             {selectedEvent.type === 'supersaw-chords' && (
               <div className="pt-1.5 border-t border-neutral-800/80 flex flex-wrap items-center gap-3">
                 <label className="flex items-center gap-1.5">
@@ -1037,6 +1147,7 @@ export const SynthPresetPanel: React.FC<SynthPresetPanelProps> = ({
               </div>
             )}
 
+            {/* Snare Buildup 固有パラメータ行 */}
             {selectedEvent.type === 'snare-buildup' && (
               <div className="pt-1.5 border-t border-neutral-800/80 flex flex-wrap items-center gap-4">
                 <div className="flex items-center gap-1.5">
@@ -1090,8 +1201,7 @@ export const SynthPresetPanel: React.FC<SynthPresetPanelProps> = ({
             )}
 
             {(selectedEvent.type === 'riser-noise' ||
-              selectedEvent.type === 'impact' ||
-              selectedEvent.type === 'offbeat-hat') && (
+              selectedEvent.type === 'impact') && (
               <div className="pt-1.5 border-t border-neutral-800/80 text-[11px] text-neutral-400">
                 {BUILTIN_PRESET_META[LANE_INDEX_BY_TYPE[selectedEvent.type]].description}
               </div>

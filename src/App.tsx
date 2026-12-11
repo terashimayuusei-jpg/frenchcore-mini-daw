@@ -1,5 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useProjectStore } from './store/useProjectStore';
+import {
+  ONE_SHOT_COLOR_PALETTE,
+  resolveKickSlots,
+  resolveOneShotTrack,
+  useProjectStore,
+} from './store/useProjectStore';
 import { audioBufferCache } from './audio/AudioBufferCache';
 import { audioEngine } from './audio/AudioEngine';
 import {
@@ -8,6 +13,7 @@ import {
   getClipStretchDescriptor,
   type ClipStretchDescriptor,
 } from './audio/TimeStretch';
+import { clearOneShotCaches } from './audio/OneShotEngine';
 import { clearVocalChopCaches } from './audio/VocalChopEngine';
 import { exportProjectToWav } from './audio/WavExporter';
 import {
@@ -22,10 +28,11 @@ import {
 import { TransportBar } from './components/TransportBar';
 import { TimelineCanvas, type SelectedClipRef } from './components/TimelineCanvas';
 import { SynthPresetPanel } from './components/SynthPresetPanel';
+import { OneShotLane } from './components/OneShotLane';
 import { VocalChopModal, VocalChopTrackBar } from './components/VocalChopModal';
 import { KickLane } from './components/KickLane';
 import { FileDropOverlay, type DropImportTarget } from './components/FileDropOverlay';
-import type { AudioClip } from './types/project';
+import type { AudioClip, OneShotSample } from './types/project';
 
 const MIN_PPB = 16;
 const MAX_PPB = 160;
@@ -36,7 +43,9 @@ export default function App() {
   const resetProject = useProjectStore((s) => s.resetProject);
   const addClip = useProjectStore((s) => s.addClip);
   const setKickFile = useProjectStore((s) => s.setKickFile);
+  const setKickSlotFile = useProjectStore((s) => s.setKickSlotFile);
   const updateVocalChopTrack = useProjectStore((s) => s.updateVocalChopTrack);
+  const addOneShotSample = useProjectStore((s) => s.addOneShotSample);
 
   const [isPlaying, setIsPlaying] = useState(false);
   const [isExporting, setIsExporting] = useState(false);
@@ -64,6 +73,11 @@ export default function App() {
   const autosaveTimerRef = useRef<number | null>(null);
   const latestProjectRef = useRef(project);
   latestProjectRef.current = project;
+
+  const kickSlots = useMemo(
+    () => resolveKickSlots(project.kickTrack),
+    [project.kickTrack]
+  );
 
   // 1. 起動時にIndexedDBから音声ファイルとRemixProjectを復元
   useEffect(() => {
@@ -105,7 +119,7 @@ export default function App() {
           );
         } else {
           setStatusMessage(
-            'WAVをウィンドウへドラッグ＆ドロップ、または各トラックから読み込んで制作を開始できます。'
+            'WAV/MP3をウィンドウへドラッグ＆ドロップ、または各トラックから読み込んで制作を開始できます。'
           );
         }
         setSaveStatus('saved');
@@ -148,7 +162,7 @@ export default function App() {
     };
   }, [project]);
 
-  // 3. Phase 5: preserve-pitch クリップの自動事前ベイク（200msデバウンス）
+  // 3. preserve-pitch クリップの自動事前ベイク（200msデバウンス）
   const requiredStretchDescriptors = useMemo(() => {
     const map = new Map<string, ClipStretchDescriptor>();
     for (const track of project.stemTracks) {
@@ -192,7 +206,6 @@ export default function App() {
                   desc.pitchSemitones >= 0 ? `+${desc.pitchSemitones}` : desc.pitchSemitones
                 }st${desc.formantCompensation ? ' / フォルマント補正ON' : ''}）`
               );
-              // 再生中ならストレッチ済みバッファへ自動差し替え
               if (audioEngine.isPlaying) {
                 void audioEngine.play(
                   latestProjectRef.current,
@@ -339,28 +352,35 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [handlePlayPause]);
 
-  // 共通のキックWAV読み込みロジック（ファイル入力 & ドラッグ＆ドロップ共用）
+  // キックWAV（スロット別 A〜D / パンチ）読み込みロジック
   const importKickFile = useCallback(
-    async (file: File, isPunch = false) => {
+    async (file: File, options: { isPunch?: boolean; slotId?: string } = {}) => {
+      const { isPunch = false, slotId = 'A' } = options;
       try {
         const ctx = audioEngine.getContext();
         const entry = await audioBufferCache.decodeAndStore(ctx, file);
         await saveAudioFileToDB(entry.fileId, entry.fileName, entry.rawArrayBuffer);
         setFileNames((prev) => ({ ...prev, [entry.fileId]: entry.fileName }));
-        setKickFile(entry.fileId, isPunch);
+        if (isPunch) {
+          setKickFile(entry.fileId, true);
+        } else {
+          setKickSlotFile(slotId, entry.fileId);
+        }
         setCacheVersion((v) => v + 1);
         setStatusMessage(
-          `${isPunch ? 'パンチWAV' : 'キックWAV'}を読み込み・保存しました: ${entry.fileName}`
+          isPunch
+            ? `パンチWAVを読み込み・保存しました: ${entry.fileName}`
+            : `Kick ${slotId} に読み込み・保存しました: ${entry.fileName}`
         );
       } catch (err) {
         console.error(err);
         setStatusMessage('キックWAVのデコードに失敗しました。');
       }
     },
-    [setKickFile]
+    [setKickFile, setKickSlotFile]
   );
 
-  // 共通のStem WAV読み込みロジック（ファイル入力 & ドラッグ＆ドロップ共用）
+  // 共通のStem WAV読み込みロジック
   const importStemFile = useCallback(
     async (trackId: string, file: File) => {
       try {
@@ -410,13 +430,63 @@ export default function App() {
     [addClip, updateVocalChopTrack]
   );
 
-  const handleUploadKick = async (
-    e: React.ChangeEvent<HTMLInputElement>,
-    isPunch = false
+  // 単音サンプラー WAV/MP3 一括読み込みロジック（Step B）
+  const importOneShotFiles = useCallback(
+    async (files: File[]) => {
+      if (files.length === 0) return;
+      const ctx = audioEngine.getContext();
+      let addedCount = 0;
+      let colorIdx = resolveOneShotTrack(latestProjectRef.current.oneShotTrack).samples
+        .length;
+
+      for (const file of files) {
+        try {
+          const entry = await audioBufferCache.decodeAndStore(ctx, file);
+          await saveAudioFileToDB(entry.fileId, entry.fileName, entry.rawArrayBuffer);
+          setFileNames((prev) => ({ ...prev, [entry.fileId]: entry.fileName }));
+
+          const displayName = entry.fileName.replace(/\.[^.]+$/, '') || entry.fileName;
+          const sample: OneShotSample = {
+            id: crypto.randomUUID(),
+            fileId: entry.fileId,
+            name: displayName,
+            color: ONE_SHOT_COLOR_PALETTE[colorIdx % ONE_SHOT_COLOR_PALETTE.length],
+            gain: 1.0,
+          };
+          addOneShotSample(sample);
+          colorIdx += 1;
+          addedCount += 1;
+        } catch (err) {
+          console.error(`単音デコード失敗: ${file.name}`, err);
+        }
+      }
+
+      if (addedCount > 0) {
+        setCacheVersion((v) => v + 1);
+        setStatusMessage(
+          `単音サンプラーに ${addedCount} 件追加・保存しました（1/4拍グリッドをクリックして配置できます）。`
+        );
+      } else {
+        setStatusMessage('単音ファイルのデコードに失敗しました。');
+      }
+    },
+    [addOneShotSample]
+  );
+
+  const handleUploadKickSlot = async (
+    slotId: string,
+    e: React.ChangeEvent<HTMLInputElement>
   ) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    await importKickFile(file, isPunch);
+    await importKickFile(file, { slotId });
+    e.target.value = '';
+  };
+
+  const handleUploadPunch = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    await importKickFile(file, { isPunch: true });
     e.target.value = '';
   };
 
@@ -430,18 +500,28 @@ export default function App() {
     e.target.value = '';
   };
 
+  const handleUploadOneShots = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.target.files ?? []);
+    if (files.length === 0) return;
+    await importOneShotFiles(files);
+    e.target.value = '';
+  };
+
   // 全画面ドロップオーバーレイからの読込ハンドラ
-  const handleDropImportAudioFile = useCallback(
-    (file: File, target: DropImportTarget) => {
-      if (target.kind === 'kick') {
-        void importKickFile(file, false);
+  const handleDropImportAudioFiles = useCallback(
+    (files: File[], target: DropImportTarget) => {
+      if (files.length === 0) return;
+      if (target.kind === 'oneshot') {
+        void importOneShotFiles(files);
+      } else if (target.kind === 'kick') {
+        void importKickFile(files[0], { slotId: target.slotId });
       } else if (target.kind === 'punch') {
-        void importKickFile(file, true);
+        void importKickFile(files[0], { isPunch: true });
       } else {
-        void importStemFile(target.trackId, file);
+        void importStemFile(target.trackId, files[0]);
       }
     },
-    [importKickFile, importStemFile]
+    [importOneShotFiles, importKickFile, importStemFile]
   );
 
   const handleUploadVocalChopSource = async (
@@ -465,7 +545,7 @@ export default function App() {
     }
   };
 
-  // WAV書き出し（未ベイクのタイムストレッチがあれば先に完了させてからレンダリング）
+  // WAV書き出し
   const handleExportWav = async (loopOnly: boolean) => {
     setIsExporting(true);
     try {
@@ -508,8 +588,14 @@ export default function App() {
       const referencedIds = new Set<string>();
       if (imported.kickTrack.kickFileId) referencedIds.add(imported.kickTrack.kickFileId);
       if (imported.kickTrack.punchFileId) referencedIds.add(imported.kickTrack.punchFileId);
+      for (const slot of imported.kickTrack.slots ?? []) {
+        if (slot.fileId) referencedIds.add(slot.fileId);
+      }
       if (imported.vocalChopTrack.sourceFileId) {
         referencedIds.add(imported.vocalChopTrack.sourceFileId);
+      }
+      for (const sample of imported.oneShotTrack?.samples ?? []) {
+        referencedIds.add(sample.fileId);
       }
       for (const track of imported.stemTracks) {
         for (const clip of track.clips) referencedIds.add(clip.fileId);
@@ -545,6 +631,7 @@ export default function App() {
     setIsVocalChopOpen(false);
     audioBufferCache.clear();
     clearVocalChopCaches();
+    clearOneShotCaches();
     setFileNames({});
     await clearAllPersistenceData();
     resetProject();
@@ -597,6 +684,16 @@ export default function App() {
           onZoomChange={handleZoomChange}
         />
 
+        <OneShotLane
+          pixelsPerBeat={pixelsPerBeat}
+          scrollLeft={scrollLeft}
+          cacheVersion={cacheVersion}
+          onScrollLeftChange={handleScrollLeftChange}
+          onZoomChange={handleZoomChange}
+          onUploadOneShots={(e) => void handleUploadOneShots(e)}
+          onStatusMessage={setStatusMessage}
+        />
+
         <SynthPresetPanel
           pixelsPerBeat={pixelsPerBeat}
           scrollLeft={scrollLeft}
@@ -611,7 +708,8 @@ export default function App() {
           fileNames={fileNames}
           onScrollLeftChange={handleScrollLeftChange}
           onZoomChange={handleZoomChange}
-          onUploadKick={(e, isPunch) => void handleUploadKick(e, isPunch)}
+          onUploadKickSlot={(slotId, e) => void handleUploadKickSlot(slotId, e)}
+          onUploadPunch={(e) => void handleUploadPunch(e)}
           onStatusMessage={setStatusMessage}
         />
       </div>
@@ -629,8 +727,9 @@ export default function App() {
       />
 
       <FileDropOverlay
+        kickSlots={kickSlots}
         stemTracks={project.stemTracks}
-        onImportAudioFile={handleDropImportAudioFile}
+        onImportAudioFiles={handleDropImportAudioFiles}
         onStatusMessage={setStatusMessage}
       />
     </div>

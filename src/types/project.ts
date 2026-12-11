@@ -1,5 +1,6 @@
 export type StretchMode = 'repitch' | 'preserve-pitch';
 export type FilterType = 'highpass' | 'lowpass';
+export type HatPresetType = '909-open' | 'crisp-bright' | 'trashy-fc' | 'tight-closed';
 
 export interface AutomationPoint {
   beat: number;
@@ -35,15 +36,25 @@ export interface StemTrack {
   clips: AudioClip[];
 }
 
+export interface KickSlot {
+  id: string; // 'A' | 'B' | 'C' | 'D'
+  label: string;
+  color: string;
+  fileId: string | null;
+  gain: number; // スロット個別音量 (0 ~ 1.5)
+}
+
 export interface KickStep {
-  beat: number;
-  semitoneOffset: number;
-  velocity: number;
+  beat: number; // 拍位置（0.25 / 0.125刻みで16分・32分ロール可）
+  semitoneOffset: number; // ピッチ変化 (-12 ~ +12)
+  velocity: number; // ステップ個別音量 (0 ~ 1)
+  slotId?: string; // 使用するキックスロットID（未指定時は 'A'）
 }
 
 export interface KickTrack {
-  kickFileId: string | null;
-  punchFileId: string | null;
+  kickFileId: string | null; // スロットAと同期（後方互換用）
+  punchFileId: string | null; // 任意：パンチ分離書き出し対応用（ピッチ固定で同時発音）
+  slots?: KickSlot[]; // 複数キックWAVスロット (A〜D)
   volume: number;
   muted: boolean;
   solo: boolean;
@@ -69,6 +80,8 @@ export interface BuiltinEvent {
     progressionId?: string;
     maxDivision?: 8 | 16 | 32;
     pitchRiseSemitones?: number;
+    hatPreset?: HatPresetType;
+    hatDecay?: number; // ハイハット長さ倍率 (0.4 ~ 1.8)
   };
 }
 
@@ -100,17 +113,43 @@ export interface VocalChopTrack {
   steps: VocalChopStep[];
 }
 
+export interface OneShotSample {
+  id: string;
+  fileId: string;
+  name: string;
+  color: string;
+  gain: number; // サンプル共通音量 (0 ~ 1.5)
+}
+
+export interface OneShotEvent {
+  id: string;
+  sampleId: string;
+  beat: number; // 1/4拍 (0.25) 単位で配置
+  volume: number; // イベント個別音量 (0 ~ 1.5)
+  semitoneOffset: number; // ピッチ (-12 ~ +12)
+  reverse: boolean; // 逆再生
+}
+
+export interface OneShotTrack {
+  volume: number;
+  muted: boolean;
+  solo: boolean;
+  duckingAmount: number;
+  samples: OneShotSample[];
+  events: OneShotEvent[];
+}
+
 export interface MasterSettings {
   volume: number;
-  clipperDrive: number;
-  limiterThresholdDb: number;
+  clipperDrive: number; // 1.0 ~ 4.0
+  limiterThresholdDb: number; // 例: -0.5 dB
 }
 
 export interface RemixProject {
   version: number;
   name: string;
-  bpm: number;
-  totalBars: number;
+  bpm: number; // デフォルト 200
+  totalBars: number; // デフォルト 64 (256拍)
   loopEnabled: boolean;
   loopStartBeat: number;
   loopEndBeat: number;
@@ -120,8 +159,11 @@ export interface RemixProject {
     volume: number;
     muted: boolean;
     duckingAmount: number;
+    laneVolumes?: Partial<Record<BuiltinEventType, number>>;
+    laneMuted?: Partial<Record<BuiltinEventType, boolean>>;
     events: BuiltinEvent[];
   };
   vocalChopTrack: VocalChopTrack;
+  oneShotTrack?: OneShotTrack;
   master: MasterSettings;
 }
