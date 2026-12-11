@@ -1,10 +1,12 @@
-import type { RemixProject } from '../types/project';
+import type { RemixProject, VocalSlice } from '../types/project';
 import { audioBufferCache } from './AudioBufferCache';
 import { scheduleProjectGraph, type ScheduledGraphHandle } from './RenderGraph';
+import { triggerVocalSlicePreview } from './VocalChopEngine';
 
 export class AudioEngine {
   private ctx: AudioContext | null = null;
   private activeHandle: ScheduledGraphHandle | null = null;
+  private activePreviewHandle: { stop: () => void } | null = null;
   private loopTimerId: number | null = null;
 
   private isPlayingState = false;
@@ -41,6 +43,7 @@ export class AudioEngine {
       await ctx.resume();
     }
 
+    this.stopPreview();
     this.stopInternal();
 
     const startBeat = fromBeat ?? this.playStartBeat;
@@ -71,12 +74,42 @@ export class AudioEngine {
     this.loopTimerId = window.setTimeout(() => {
       if (!this.isPlayingState) return;
       if (useLoop) {
-        // ループ先頭へ折り返し
         void this.play(project, project.loopStartBeat);
       } else {
         this.stop();
       }
     }, Math.max(20, segmentDurationMs - 15));
+  }
+
+  /**
+   * ボーカルチョップ用スライスの単発試聴（UIとAudioNodeの分離を維持）
+   */
+  async previewVocalSlice(
+    project: RemixProject,
+    slice: VocalSlice,
+    overrideSemitone = 0,
+    velocity = 1.0
+  ): Promise<void> {
+    const ctx = this.getContext();
+    if (ctx.state === 'suspended') {
+      await ctx.resume();
+    }
+    this.stopPreview();
+    this.activePreviewHandle = triggerVocalSlicePreview(
+      ctx,
+      project.vocalChopTrack,
+      audioBufferCache,
+      slice,
+      overrideSemitone,
+      velocity
+    );
+  }
+
+  stopPreview(): void {
+    if (this.activePreviewHandle) {
+      this.activePreviewHandle.stop();
+      this.activePreviewHandle = null;
+    }
   }
 
   pause(): void {
@@ -86,6 +119,7 @@ export class AudioEngine {
   }
 
   stop(resetBeat = 0): void {
+    this.stopPreview();
     this.stopInternal();
     this.playStartBeat = resetBeat;
   }

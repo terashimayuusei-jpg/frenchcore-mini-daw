@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useProjectStore } from './store/useProjectStore';
 import { audioBufferCache } from './audio/AudioBufferCache';
 import { audioEngine } from './audio/AudioEngine';
+import { clearVocalChopCaches } from './audio/VocalChopEngine';
 import { exportProjectToWav } from './audio/WavExporter';
 import {
   clearAllPersistenceData,
@@ -15,6 +16,7 @@ import {
 import { TransportBar } from './components/TransportBar';
 import { TimelineCanvas, type SelectedClipRef } from './components/TimelineCanvas';
 import { SynthPresetPanel } from './components/SynthPresetPanel';
+import { VocalChopModal, VocalChopTrackBar } from './components/VocalChopModal';
 import { KickLane } from './components/KickLane';
 import type { AudioClip } from './types/project';
 
@@ -27,6 +29,7 @@ export default function App() {
   const resetProject = useProjectStore((s) => s.resetProject);
   const addClip = useProjectStore((s) => s.addClip);
   const setKickFile = useProjectStore((s) => s.setKickFile);
+  const updateVocalChopTrack = useProjectStore((s) => s.updateVocalChopTrack);
 
   const [isPlaying, setIsPlaying] = useState(false);
   const [isExporting, setIsExporting] = useState(false);
@@ -39,10 +42,16 @@ export default function App() {
   const [fileNames, setFileNames] = useState<Record<string, string>>({});
   const [cacheVersion, setCacheVersion] = useState(0);
 
-  // TimelineCanvas / SynthPresetPanel / KickLane 共通のズーム・スクロール状態
+  // TimelineCanvas / SynthPresetPanel / VocalChopTrackBar / KickLane 共通のズーム・スクロール状態
   const [pixelsPerBeat, setPixelsPerBeat] = useState(44);
   const [scrollLeft, setScrollLeft] = useState(0);
   const [selectedClip, setSelectedClip] = useState<SelectedClipRef | null>(null);
+
+  // Vocal Chop モーダル開閉＆初期表示4小節ページ
+  const [isVocalChopOpen, setIsVocalChopOpen] = useState(false);
+  const [vocalChopInitialPage, setVocalChopInitialPage] = useState<number | undefined>(
+    undefined
+  );
 
   const isHydratingRef = useRef(true);
   const resyncTimerRef = useRef<number | null>(null);
@@ -88,7 +97,7 @@ export default function App() {
           );
         } else {
           setStatusMessage(
-            '1. キックWAV読込 → 2. 内蔵プリセットやStem配置 → 3. 再生・WAV書き出し'
+            '1. キックWAV読込 → 2. Stem・ボーカルチョップ・内蔵FX配置 → 3. 再生・WAV書き出し'
           );
         }
         setSaveStatus('saved');
@@ -302,6 +311,12 @@ export default function App() {
       };
       addClip(trackId, newClip);
       setSelectedClip({ trackId, clipId: newClip.id });
+
+      // Vocalトラックへ読み込んだ際、ボーカルチョップソースが未設定なら自動選択
+      if (trackId === 'stem-vocal' && !project.vocalChopTrack.sourceFileId) {
+        updateVocalChopTrack({ sourceFileId: entry.fileId });
+      }
+
       setCacheVersion((v) => v + 1);
       setStatusMessage(
         `ステムを追加・保存しました: ${entry.fileName}（クリップ選択時の上部欄で原曲BPM調整可）`
@@ -309,6 +324,28 @@ export default function App() {
     } catch (err) {
       console.error(err);
       setStatusMessage('音声ファイルのデコードに失敗しました。');
+    } finally {
+      e.target.value = '';
+    }
+  };
+
+  // Vocal Chopモーダル内からの直接WAV読み込み＋IndexedDB永続化
+  const handleUploadVocalChopSource = async (
+    e: React.ChangeEvent<HTMLInputElement>
+  ) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const ctx = audioEngine.getContext();
+      const entry = await audioBufferCache.decodeAndStore(ctx, file);
+      await saveAudioFileToDB(entry.fileId, entry.fileName, entry.rawArrayBuffer);
+      setFileNames((prev) => ({ ...prev, [entry.fileId]: entry.fileName }));
+      updateVocalChopTrack({ sourceFileId: entry.fileId });
+      setCacheVersion((v) => v + 1);
+      setStatusMessage(`ボーカルチョップ用WAVを読み込み・保存しました: ${entry.fileName}`);
+    } catch (err) {
+      console.error(err);
+      setStatusMessage('ボーカルWAVのデコードに失敗しました。');
     } finally {
       e.target.value = '';
     }
@@ -355,6 +392,9 @@ export default function App() {
       const referencedIds = new Set<string>();
       if (imported.kickTrack.kickFileId) referencedIds.add(imported.kickTrack.kickFileId);
       if (imported.kickTrack.punchFileId) referencedIds.add(imported.kickTrack.punchFileId);
+      if (imported.vocalChopTrack.sourceFileId) {
+        referencedIds.add(imported.vocalChopTrack.sourceFileId);
+      }
       for (const track of imported.stemTracks) {
         for (const clip of track.clips) referencedIds.add(clip.fileId);
       }
@@ -387,7 +427,9 @@ export default function App() {
     audioEngine.stop(0);
     setIsPlaying(false);
     setSelectedClip(null);
+    setIsVocalChopOpen(false);
     audioBufferCache.clear();
+    clearVocalChopCaches();
     setFileNames({});
     await clearAllPersistenceData();
     resetProject();
@@ -426,6 +468,18 @@ export default function App() {
           onStatusMessage={setStatusMessage}
         />
 
+        <VocalChopTrackBar
+          pixelsPerBeat={pixelsPerBeat}
+          scrollLeft={scrollLeft}
+          fileNames={fileNames}
+          onOpenModal={(barPage) => {
+            setVocalChopInitialPage(barPage);
+            setIsVocalChopOpen(true);
+          }}
+          onScrollLeftChange={handleScrollLeftChange}
+          onZoomChange={handleZoomChange}
+        />
+
         <SynthPresetPanel
           pixelsPerBeat={pixelsPerBeat}
           scrollLeft={scrollLeft}
@@ -444,6 +498,18 @@ export default function App() {
           onStatusMessage={setStatusMessage}
         />
       </div>
+
+      <VocalChopModal
+        isOpen={isVocalChopOpen}
+        initialBarPage={vocalChopInitialPage}
+        onClose={() => setIsVocalChopOpen(false)}
+        fileNames={fileNames}
+        cacheVersion={cacheVersion}
+        isPlaying={isPlaying}
+        onPlayPause={() => void handlePlayPause()}
+        onUploadVocalSource={(e) => void handleUploadVocalChopSource(e)}
+        onStatusMessage={setStatusMessage}
+      />
     </div>
   );
 }

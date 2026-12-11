@@ -1,6 +1,7 @@
 import type { AutomationPoint, RemixProject, StemTrack } from '../types/project';
 import type { AudioBufferCache } from './AudioBufferCache';
 import { scheduleBuiltinEvents } from './SynthPresets';
+import { scheduleVocalChopTrack } from './VocalChopEngine';
 
 export interface ScheduleOptions {
   /** 再生・書き出し開始位置（拍） */
@@ -72,7 +73,7 @@ function createClipperCurve(drive: number): Float32Array<ArrayBuffer> {
 /**
  * キックが鳴る拍に完全同期したダッキングエンベロープをGainNodeへスケジュール
  */
-function scheduleDuckingEnvelope(
+export function scheduleDuckingEnvelope(
   gainParam: AudioParam,
   kickBeats: number[],
   duckingAmount: number,
@@ -386,7 +387,7 @@ export function scheduleProjectGraph(
     }
   }
 
-  // --- 4. Builtin Synth / FX トラックのスケジュール（拍同期ダッキング＋WAV書き出し対応） ---
+  // --- 4. Builtin Synth / FX トラックのスケジュール ---
   const builtinTrack = project.builtinTrack;
   if (
     isTrackAudible(builtinTrack.muted, false) &&
@@ -414,6 +415,40 @@ export function scheduleProjectGraph(
       builtinDuckingNode,
       project.bpm,
       options,
+      sources
+    );
+  }
+
+  // --- 5. Vocal Chop 専用トラックのスケジュール（Phase 4: HPF250Hz〜 -> 強コンプ -> 深めIRリバーブ -> 拍同期ダッキング） ---
+  const vocalChopTrack = project.vocalChopTrack;
+  if (
+    isTrackAudible(vocalChopTrack.muted, vocalChopTrack.solo) &&
+    vocalChopTrack.sourceFileId &&
+    vocalChopTrack.steps.length > 0
+  ) {
+    const vocalVolumeNode = ctx.createGain();
+    vocalVolumeNode.gain.value = vocalChopTrack.volume;
+
+    const vocalDuckingNode = ctx.createGain();
+    scheduleDuckingEnvelope(
+      vocalDuckingNode.gain,
+      activeKickBeats,
+      vocalChopTrack.duckingAmount,
+      0.6,
+      secPerBeat,
+      options
+    );
+
+    vocalDuckingNode.connect(vocalVolumeNode);
+    vocalVolumeNode.connect(masterInput);
+
+    scheduleVocalChopTrack(
+      ctx,
+      vocalChopTrack,
+      cache,
+      project.bpm,
+      options,
+      vocalDuckingNode,
       sources
     );
   }
