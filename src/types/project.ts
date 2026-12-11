@@ -246,6 +246,16 @@ export interface LeadSynthParams {
   reverbDucking: number; // 0 ~ 0.95 (鳴っている間リバーブをダッキング)
 }
 
+export interface LeadPitchBendPoint {
+  beat: number;
+  semitones: number; // -12 ~ +12
+}
+
+export interface LeadFilterPoint {
+  beat: number;
+  cutoffHz: number; // 200 ~ 18000
+}
+
 export interface LeadTrack {
   volume: number; // 0 ~ 1.5
   muted: boolean;
@@ -255,4 +265,8 @@ export interface LeadTrack {
   scale: 'minor' | 'major';
   params: LeadSynthParams;
   notes: LeadNote[];
+  // --- Phase 2 追加 ---
+  pitchBendAutomation?: LeadPitchBendPoint[];
+  filterAutomationEnabled?: boolean;
+  filterAutomation?: LeadFilterPoint[];
 }

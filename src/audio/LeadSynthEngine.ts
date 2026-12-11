@@ -1,6 +1,8 @@
 import type {
   LeadDriveMode,
+  LeadFilterPoint,
   LeadNote,
+  LeadPitchBendPoint,
   LeadSynthParams,
   LeadTrack,
 } from '../types/project';
@@ -359,10 +361,13 @@ export function createDefaultLeadTrack(): LeadTrack {
     scale: 'minor',
     params: createDefaultLeadParams(),
     notes: [],
+    pitchBendAutomation: [],
+    filterAutomationEnabled: false,
+    filterAutomation: [],
   };
 }
 
-/** 既存プロジェクトデータに leadTrack が無い場合の後方互換リゾルバ */
+/** 既存プロジェクトデータに leadTrack や Phase 2 フィールドが無い場合の後方互換リゾルバ */
 export function resolveLeadTrack(raw?: Partial<LeadTrack>): LeadTrack {
   const def = createDefaultLeadTrack();
   if (!raw) return def;
@@ -380,6 +385,13 @@ export function resolveLeadTrack(raw?: Partial<LeadTrack>): LeadTrack {
       ...(raw.params ?? {}),
     },
     notes: Array.isArray(raw.notes) ? raw.notes : [],
+    pitchBendAutomation: Array.isArray(raw.pitchBendAutomation)
+      ? raw.pitchBendAutomation
+      : [],
+    filterAutomationEnabled: Boolean(raw.filterAutomationEnabled),
+    filterAutomation: Array.isArray(raw.filterAutomation)
+      ? raw.filterAutomation
+      : [],
   };
 }
 
@@ -389,6 +401,57 @@ function midiToFreq(midi: number): number {
 
 function clampFreq(hz: number): number {
   return Math.max(40, Math.min(19500, hz));
+}
+
+/** 任意拍におけるオートメーション値の線形補間 */
+function sampleLinearPoints<T extends { beat: number }>(
+  points: T[],
+  beat: number,
+  getValue: (p: T) => number,
+  defaultValue: number
+): number {
+  if (points.length === 0) return defaultValue;
+  if (beat <= points[0].beat) return getValue(points[0]);
+  const last = points[points.length - 1];
+  if (beat >= last.beat) return getValue(last);
+
+  for (let i = 0; i < points.length - 1; i++) {
+    const a = points[i];
+    const b = points[i + 1];
+    if (beat >= a.beat && beat <= b.beat) {
+      const span = b.beat - a.beat;
+      if (span <= 0.0001) return getValue(b);
+      const t = (beat - a.beat) / span;
+      return getValue(a) + (getValue(b) - getValue(a)) * t;
+    }
+  }
+  return defaultValue;
+}
+
+/** 任意拍におけるカットオフ周波数の対数補間 */
+function sampleLogFreqPoints(
+  points: LeadFilterPoint[],
+  beat: number,
+  defaultHz: number
+): number {
+  if (points.length === 0) return clampFreq(defaultHz);
+  if (beat <= points[0].beat) return clampFreq(points[0].cutoffHz);
+  const last = points[points.length - 1];
+  if (beat >= last.beat) return clampFreq(last.cutoffHz);
+
+  for (let i = 0; i < points.length - 1; i++) {
+    const a = points[i];
+    const b = points[i + 1];
+    if (beat >= a.beat && beat <= b.beat) {
+      const span = b.beat - a.beat;
+      if (span <= 0.0001) return clampFreq(b.cutoffHz);
+      const t = (beat - a.beat) / span;
+      const logA = Math.log2(clampFreq(a.cutoffHz));
+      const logB = Math.log2(clampFreq(b.cutoffHz));
+      return clampFreq(Math.pow(2, logA + (logB - logA) * t));
+    }
+  }
+  return clampFreq(defaultHz);
 }
 
 // --- 歪みウェーブシェイパー生成 ---
@@ -417,13 +480,11 @@ function createDriveCurve(
       const y = x * k;
       curve[i] = Math.max(-1, Math.min(1, y * 0.7 + Math.tanh(y) * 0.3));
     } else if (mode === 'scream') {
-      // 非対称ハードクリップ＋2次倍音強調（ハードスタイル／スクリーマー定番）
       const k = 1 + amt * 22;
       const biased = x + amt * 0.24;
       const shaped = Math.tanh(biased * k) - Math.tanh(amt * 0.24 * k) * 0.65;
       curve[i] = Math.max(-1, Math.min(1, shaped * 1.15));
     } else {
-      // Wavefold 風（金属的・攻撃的な倍音）
       const k = 1 + amt * 7.5;
       const folded = Math.sin(x * k * Math.PI * 0.72);
       curve[i] = Math.tanh(folded * (1.2 + amt * 2.5));
@@ -467,7 +528,6 @@ function getReverbImpulseBuffer(ctx: BaseAudioContext, decaySec: number): AudioB
   const buffer = ctx.createBuffer(2, length, sampleRate);
   const preDelaySamples = Math.floor(sampleRate * 0.016);
 
-  // 簡易ローパス付き減衰ステレオノイズIR
   for (let ch = 0; ch < 2; ch++) {
     const data = buffer.getChannelData(ch);
     let lp = 0;
@@ -488,7 +548,6 @@ function getReverbImpulseBuffer(ctx: BaseAudioContext, decaySec: number): AudioB
   return buffer;
 }
 
-/** 重複・隣接する時間区間をマージ（ダッキングエンベロープの破綻防止） */
 function mergeIntervals(intervals: Array<[number, number]>): Array<[number, number]> {
   if (intervals.length === 0) return [];
   const sorted = [...intervals].sort((a, b) => a[0] - b[0]);
@@ -505,13 +564,14 @@ function mergeIntervals(intervals: Array<[number, number]>): Array<[number, numb
   return merged;
 }
 
-/** 単一ボイス（1ノート分）のオシレーター＋フィルター＋ADSR＋グライド＋ビブラート構築 */
+/** 単一ボイス（1ノート分）のオシレーター＋フィルター＋ADSR＋グライド＋ビブラート＋ピッチベンド接続 */
 function scheduleLeadVoice(
   ctx: BaseAudioContext,
   note: LeadNote,
   prevNote: LeadNote | null,
   params: LeadSynthParams,
   destination: AudioNode,
+  pitchBendNode: AudioNode | null,
   when: number,
   holdDurSec: number,
   stopLimitSec: number,
@@ -567,11 +627,13 @@ function scheduleLeadVoice(
   if (decEnd > atkEnd + 0.001) {
     ampGain.gain.exponentialRampToValueAtTime(sustainLevel, decEnd);
   }
-  // Note Off 時点の値を固定してからリリース
   if (noteOffTime > decEnd + 0.001) {
     ampGain.gain.setValueAtTime(sustainLevel, noteOffTime);
   }
-  ampGain.gain.exponentialRampToValueAtTime(0.0001, Math.max(noteOffTime + 0.005, envEndTime));
+  ampGain.gain.exponentialRampToValueAtTime(
+    0.0001,
+    Math.max(noteOffTime + 0.005, envEndTime)
+  );
 
   filter.connect(ampGain);
   ampGain.connect(destination);
@@ -588,10 +650,12 @@ function scheduleLeadVoice(
       startFreq = midiToFreq(prevNote.midi);
       glideSec = Math.min(
         holdDurSec * 0.85,
-        Math.max(0.015, (note.slide ? Math.max(params.glideMs, 75) : params.glideMs) / 1000)
+        Math.max(
+          0.015,
+          (note.slide ? Math.max(params.glideMs, 75) : params.glideMs) / 1000
+        )
       );
     } else if (note.slide) {
-      // 直前ノートが無くてもスライド指定なら2半音下からしゃくり上げる
       startFreq = midiToFreq(note.midi - 2);
       glideSec = Math.min(holdDurSec * 0.6, Math.max(0.035, params.glideMs / 1000));
     }
@@ -645,18 +709,25 @@ function scheduleLeadVoice(
     if (vibGain) {
       vibGain.connect(osc.detune);
     }
+    if (pitchBendNode) {
+      pitchBendNode.connect(osc.detune);
+    }
   };
 
   // --- 5. Main Unison Oscillators ---
   const voices = params.unisonVoices;
   for (let v = 0; v < voices; v++) {
-    const norm = voices === 1 ? 0 : (v / (voices - 1)) * 2 - 1; // -1 ~ +1
+    const norm = voices === 1 ? 0 : (v / (voices - 1)) * 2 - 1;
     const osc = ctx.createOscillator();
     osc.type = params.waveform;
     osc.detune.value = norm * params.detuneCents;
     applyPitchToOsc(osc, 1.0);
 
-    if (voices > 1 && params.stereoWidth > 0.01 && typeof ctx.createStereoPanner === 'function') {
+    if (
+      voices > 1 &&
+      params.stereoWidth > 0.01 &&
+      typeof ctx.createStereoPanner === 'function'
+    ) {
       const panner = ctx.createStereoPanner();
       panner.pan.value = Math.max(-1, Math.min(1, norm * params.stereoWidth));
       osc.connect(panner);
@@ -685,7 +756,7 @@ function scheduleLeadVoice(
     sources.push(subOsc);
   }
 
-  // --- 7. High Octave Layer (+1oct キラキラ倍音) ---
+  // --- 7. High Octave Layer (+1oct) ---
   if (params.highOctaveMix > 0.02) {
     const hiVoices = voices >= 3 ? 2 : 1;
     for (let h = 0; h < hiVoices; h++) {
@@ -715,7 +786,7 @@ function scheduleLeadVoice(
     }
   }
 
-  // --- 8. Air Noise Layer (抜け感用ハイパスノイズ) ---
+  // --- 8. Air Noise Layer ---
   if (params.noiseMix > 0.015) {
     const noiseSrc = ctx.createBufferSource();
     noiseSrc.buffer = getLeadNoiseBuffer(ctx);
@@ -739,7 +810,7 @@ function scheduleLeadVoice(
 }
 
 /**
- * Lead Synth トラック全体のスケジューリング（リアルタイム再生＆WAV書き出し両対応）
+ * Lead Synth トラック全体のスケジューリング（Phase 2: Pitch Bend & Filter Automation 対応）
  */
 export function scheduleLeadTrack(
   ctx: BaseAudioContext,
@@ -768,8 +839,35 @@ export function scheduleLeadTrack(
   );
   if (activeNotes.length === 0) return;
 
+  // --- Phase 2: Pitch Bend オートメーション（ConstantSource -> 全オシレーターの detune へ加算） ---
+  let pitchBendSource: ConstantSourceNode | null = null;
+  const bendPoints: LeadPitchBendPoint[] = [...(track.pitchBendAutomation ?? [])].sort(
+    (a, b) => a.beat - b.beat
+  );
+  const hasActivePitchBend =
+    bendPoints.length > 0 && bendPoints.some((p) => Math.abs(p.semitones) > 0.01);
+
+  if (hasActivePitchBend && typeof ctx.createConstantSource === 'function') {
+    pitchBendSource = ctx.createConstantSource();
+    const startSt = sampleLinearPoints(bendPoints, startBeat, (p) => p.semitones, 0);
+    pitchBendSource.offset.setValueAtTime(startSt * 100, baseTime);
+
+    for (const pt of bendPoints) {
+      if (pt.beat <= startBeat) continue;
+      if (pt.beat >= endBeat) break;
+      const t = baseTime + (pt.beat - startBeat) * secPerBeat;
+      pitchBendSource.offset.linearRampToValueAtTime(pt.semitones * 100, t);
+    }
+
+    const endSt = sampleLinearPoints(bendPoints, endBeat, (p) => p.semitones, 0);
+    pitchBendSource.offset.linearRampToValueAtTime(endSt * 100, rangeEndTime);
+
+    pitchBendSource.start(baseTime);
+    pitchBendSource.stop(rangeEndTime + 0.1);
+    sources.push(pitchBendSource);
+  }
+
   // --- トラック共通FXバス構築 ---
-  // VoiceBus -> HPF(130Hz) -> Drive(WaveShaper) -> Presence EQ -> Dry + Delay + DuckingReverb -> destination
   const voiceBus = ctx.createGain();
   voiceBus.gain.value = 1.0;
 
@@ -781,7 +879,6 @@ export function scheduleLeadTrack(
   shaper.curve = createDriveCurve(params.driveMode, params.driveAmount);
   shaper.oversample = params.driveAmount > 0.1 ? '2x' : 'none';
 
-  // Drive後の音量補正
   const driveComp = ctx.createGain();
   driveComp.gain.value = 1 / (1 + params.driveAmount * 0.35);
 
@@ -796,10 +893,37 @@ export function scheduleLeadTrack(
   shaper.connect(driveComp);
   driveComp.connect(presenceEq);
 
+  // --- Phase 2: Filter Cutoff オートメーション（ビルドアップ／ブレイク用マスターLPF） ---
+  let postToneNode: AudioNode = presenceEq;
+  const filterPoints: LeadFilterPoint[] = [...(track.filterAutomation ?? [])].sort(
+    (a, b) => a.beat - b.beat
+  );
+  if (track.filterAutomationEnabled && filterPoints.length > 0) {
+    const autoLpf = ctx.createBiquadFilter();
+    autoLpf.type = 'lowpass';
+    autoLpf.Q.value = 1.35;
+
+    const startHz = sampleLogFreqPoints(filterPoints, startBeat, 18000);
+    autoLpf.frequency.setValueAtTime(startHz, baseTime);
+
+    for (const pt of filterPoints) {
+      if (pt.beat <= startBeat) continue;
+      if (pt.beat >= endBeat) break;
+      const t = baseTime + (pt.beat - startBeat) * secPerBeat;
+      autoLpf.frequency.exponentialRampToValueAtTime(clampFreq(pt.cutoffHz), t);
+    }
+
+    const endHz = sampleLogFreqPoints(filterPoints, endBeat, 18000);
+    autoLpf.frequency.exponentialRampToValueAtTime(endHz, rangeEndTime);
+
+    presenceEq.connect(autoLpf);
+    postToneNode = autoLpf;
+  }
+
   // Dry出力
   const dryGain = ctx.createGain();
   dryGain.gain.value = 1.0;
-  presenceEq.connect(dryGain);
+  postToneNode.connect(dryGain);
   dryGain.connect(destination);
 
   // BPM同期ピンポンディレイ
@@ -828,7 +952,7 @@ export function scheduleLeadTrack(
     const delayWet = ctx.createGain();
     delayWet.gain.value = params.delayMix * 0.85;
 
-    presenceEq.connect(delayFilter);
+    postToneNode.connect(delayFilter);
     delayFilter.connect(delayL);
     delayL.connect(fbL);
     fbL.connect(delayR);
@@ -867,7 +991,7 @@ export function scheduleLeadTrack(
     const revWet = ctx.createGain();
     revWet.gain.value = params.reverbMix * 0.9;
 
-    presenceEq.connect(revHpf);
+    postToneNode.connect(revHpf);
     revHpf.connect(convolver);
     convolver.connect(reverbDuckGain);
     reverbDuckGain.connect(revWet);
@@ -886,7 +1010,6 @@ export function scheduleLeadTrack(
     const noteEndBeat = note.startBeat + note.durationBeats;
     if (noteEndBeat + releaseSec / secPerBeat <= startBeat) continue;
 
-    // 再生開始位置がノートの途中の場合はスキップまたは残りを鳴らす
     const rawWhen = baseTime + (note.startBeat - startBeat) * secPerBeat;
     const rawEnd = baseTime + (noteEndBeat - startBeat) * secPerBeat;
     if (rawEnd <= baseTime + 0.005) continue;
@@ -894,7 +1017,6 @@ export function scheduleLeadTrack(
     const when = Math.max(baseTime, rawWhen);
     let effectiveEnd = Math.min(rangeEndTime, rawEnd);
 
-    // モノラルモード時は次ノート開始で綺麗に切る（レガート時はわずかにオーバーラップ）
     if (params.monophonic && nextNote && nextNote.startBeat > note.startBeat + 0.001) {
       const nextStartTime = baseTime + (nextNote.startBeat - startBeat) * secPerBeat;
       if (effectiveEnd > nextStartTime) {
@@ -914,7 +1036,6 @@ export function scheduleLeadTrack(
           )
         : rangeEndTime;
 
-    // 前ノートが近接（1拍以内）している場合のみグライド参照元として渡す
     const glidePrev =
       prevNote && note.startBeat - (prevNote.startBeat + prevNote.durationBeats) <= 0.75
         ? prevNote
@@ -926,6 +1047,7 @@ export function scheduleLeadTrack(
       glidePrev,
       params,
       voiceBus,
+      pitchBendSource,
       when,
       holdDurSec,
       stopLimit,
@@ -973,7 +1095,7 @@ export function scheduleLeadTrack(
 }
 
 /**
- * 鍵盤クリック・ノート配置時のリアルタイム単音試聴（現在の音色・FXをそのまま再現）
+ * 鍵盤クリック・ノート配置時のリアルタイム単音試聴
  */
 export function previewLeadNote(
   ctx: AudioContext,
@@ -1014,7 +1136,6 @@ export function previewLeadNote(
   eq.connect(outGain);
   outGain.connect(ctx.destination);
 
-  // 試聴時にも軽くリバーブの雰囲気を乗せる
   if (params.reverbMix > 0.05) {
     const conv = ctx.createConvolver();
     conv.buffer = getReverbImpulseBuffer(ctx, Math.min(1.6, params.reverbDecaySec));
@@ -1040,6 +1161,7 @@ export function previewLeadNote(
     null,
     { ...params, glideMs: 0 },
     hpf,
+    null,
     now,
     holdSec,
     stopLimit,

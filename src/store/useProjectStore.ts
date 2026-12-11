@@ -19,6 +19,8 @@ import type {
   OneShotTrack,
   RemixProject,
   StemTrack,
+  LeadFilterPoint,
+  LeadPitchBendPoint,
   VocalChopStep,
   VocalChopTrack,
   VocalSlice,
@@ -265,6 +267,12 @@ interface ProjectStoreState {
   updateLeadNote: (noteId: string, patch: Partial<LeadNote>) => void;
   removeLeadNote: (noteId: string) => void;
   clearLeadNotes: () => void;
+  addLeadNotes: (notes: LeadNote[]) => void;
+  updateLeadNotes: (updates: Array<{ id: string; patch: Partial<LeadNote> }>) => void;
+  removeLeadNotes: (noteIds: string[]) => void;
+  replaceLeadNotes: (removeIds: string[], addNotes: LeadNote[]) => void;
+  setLeadPitchBendAutomation: (points: LeadPitchBendPoint[]) => void;
+  setLeadFilterAutomation: (points: LeadFilterPoint[]) => void;
 }
 
 export const useProjectStore = create<ProjectStoreState>()(
@@ -1409,6 +1417,175 @@ export const useProjectStore = create<ProjectStoreState>()(
               leadTrack: {
                 ...curr,
                 notes: [],
+              },
+            },
+          };
+        }),
+      addLeadNotes: (notes) =>
+        set((state) => {
+          if (notes.length === 0) return state;
+          const curr = resolveLeadTrack(state.project.leadTrack);
+          const maxBeats = state.project.totalBars * 4;
+          const normalized = notes.map((note) => {
+            const clampedStart = Math.max(
+              0,
+              Math.min(maxBeats - 0.125, roundBeat3(note.startBeat))
+            );
+            const clampedDur = Math.max(
+              0.0625,
+              Math.min(maxBeats - clampedStart, roundBeat3(note.durationBeats))
+            );
+            return {
+              ...note,
+              midi: Math.max(36, Math.min(96, Math.round(note.midi))),
+              startBeat: clampedStart,
+              durationBeats: clampedDur,
+              velocity: Math.max(0.08, Math.min(1.0, note.velocity)),
+            };
+          });
+          return {
+            project: {
+              ...state.project,
+              leadTrack: {
+                ...curr,
+                notes: [...curr.notes, ...normalized].sort(
+                  (a, b) => a.startBeat - b.startBeat || a.midi - b.midi
+                ),
+              },
+            },
+          };
+        }),
+
+      updateLeadNotes: (updates) =>
+        set((state) => {
+          if (updates.length === 0) return state;
+          const curr = resolveLeadTrack(state.project.leadTrack);
+          const maxBeats = state.project.totalBars * 4;
+          const map = new Map(updates.map((u) => [u.id, u.patch]));
+          return {
+            project: {
+              ...state.project,
+              leadTrack: {
+                ...curr,
+                notes: curr.notes
+                  .map((n) => {
+                    const patch = map.get(n.id);
+                    if (!patch) return n;
+                    const nextStart = Math.max(
+                      0,
+                      Math.min(maxBeats - 0.125, roundBeat3(patch.startBeat ?? n.startBeat))
+                    );
+                    const nextDur = Math.max(
+                      0.0625,
+                      Math.min(
+                        maxBeats - nextStart,
+                        roundBeat3(patch.durationBeats ?? n.durationBeats)
+                      )
+                    );
+                    return {
+                      ...n,
+                      ...patch,
+                      midi: Math.max(36, Math.min(96, Math.round(patch.midi ?? n.midi))),
+                      startBeat: nextStart,
+                      durationBeats: nextDur,
+                      velocity: Math.max(0.08, Math.min(1.0, patch.velocity ?? n.velocity)),
+                    };
+                  })
+                  .sort((a, b) => a.startBeat - b.startBeat || a.midi - b.midi),
+              },
+            },
+          };
+        }),
+
+      removeLeadNotes: (noteIds) =>
+        set((state) => {
+          if (noteIds.length === 0) return state;
+          const curr = resolveLeadTrack(state.project.leadTrack);
+          const removeSet = new Set(noteIds);
+          return {
+            project: {
+              ...state.project,
+              leadTrack: {
+                ...curr,
+                notes: curr.notes.filter((n) => !removeSet.has(n.id)),
+              },
+            },
+          };
+        }),
+
+      replaceLeadNotes: (removeIds, addNotes) =>
+        set((state) => {
+          const curr = resolveLeadTrack(state.project.leadTrack);
+          const maxBeats = state.project.totalBars * 4;
+          const removeSet = new Set(removeIds);
+          const preserved = curr.notes.filter((n) => !removeSet.has(n.id));
+          const normalized = addNotes.map((note) => {
+            const clampedStart = Math.max(
+              0,
+              Math.min(maxBeats - 0.125, roundBeat3(note.startBeat))
+            );
+            const clampedDur = Math.max(
+              0.0625,
+              Math.min(maxBeats - clampedStart, roundBeat3(note.durationBeats))
+            );
+            return {
+              ...note,
+              midi: Math.max(36, Math.min(96, Math.round(note.midi))),
+              startBeat: clampedStart,
+              durationBeats: clampedDur,
+              velocity: Math.max(0.08, Math.min(1.0, note.velocity)),
+            };
+          });
+          return {
+            project: {
+              ...state.project,
+              leadTrack: {
+                ...curr,
+                notes: [...preserved, ...normalized].sort(
+                  (a, b) => a.startBeat - b.startBeat || a.midi - b.midi
+                ),
+              },
+            },
+          };
+        }),
+
+      setLeadPitchBendAutomation: (points) =>
+        set((state) => {
+          const curr = resolveLeadTrack(state.project.leadTrack);
+          const maxBeats = state.project.totalBars * 4;
+          const normalized = [...points]
+            .map((p) => ({
+              beat: Math.max(0, Math.min(maxBeats, roundBeat3(p.beat))),
+              semitones: Math.max(-12, Math.min(12, Math.round(p.semitones * 10) / 10)),
+            }))
+            .sort((a, b) => a.beat - b.beat);
+          return {
+            project: {
+              ...state.project,
+              leadTrack: {
+                ...curr,
+                pitchBendAutomation: normalized,
+              },
+            },
+          };
+        }),
+
+      setLeadFilterAutomation: (points) =>
+        set((state) => {
+          const curr = resolveLeadTrack(state.project.leadTrack);
+          const maxBeats = state.project.totalBars * 4;
+          const normalized = [...points]
+            .map((p) => ({
+              beat: Math.max(0, Math.min(maxBeats, roundBeat3(p.beat))),
+              cutoffHz: Math.max(200, Math.min(18000, Math.round(p.cutoffHz))),
+            }))
+            .sort((a, b) => a.beat - b.beat);
+          return {
+            project: {
+              ...state.project,
+              leadTrack: {
+                ...curr,
+                filterAutomation: normalized,
               },
             },
           };
