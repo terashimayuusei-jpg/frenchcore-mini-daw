@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useProjectStore } from '../store/useProjectStore';
 import { audioBufferCache } from '../audio/AudioBufferCache';
 import { audioEngine } from '../audio/AudioEngine';
+import { getClipSourceSpeed, getClipStretchDescriptor } from '../audio/TimeStretch';
 import type { AudioClip, AutomationPoint, StemTrack } from '../types/project';
 
 export const TIMELINE_HEADER_WIDTH = 248;
@@ -28,6 +29,7 @@ interface TimelineCanvasProps {
   pixelsPerBeat: number;
   scrollLeft: number;
   cacheVersion: number;
+  stretchingKeys: Set<string>;
   selectedClip: SelectedClipRef | null;
   onSelectClip: (selection: SelectedClipRef | null) => void;
   onScrollLeftChange: (nextScrollLeft: number) => void;
@@ -123,6 +125,7 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
   pixelsPerBeat,
   scrollLeft,
   cacheVersion,
+  stretchingKeys,
   selectedClip,
   onSelectClip,
   onScrollLeftChange,
@@ -154,7 +157,6 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
   const totalBeats = project.totalBars * 4;
   const totalCanvasHeight = RULER_HEIGHT + project.stemTracks.length * TRACK_HEIGHT;
 
-  // 選択中クリップオブジェクトの取得
   const selectedClipObj = useMemo(() => {
     if (!selectedClip) return null;
     const track = project.stemTracks.find((t) => t.id === selectedClip.trackId);
@@ -162,7 +164,14 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
     return track && clip ? { track, clip } : null;
   }, [project.stemTracks, selectedClip]);
 
-  // ビューポート幅をResizeObserverで追従
+  const selectedClipStretchInfo = useMemo(() => {
+    if (!selectedClipObj) return null;
+    const desc = getClipStretchDescriptor(selectedClipObj.clip, project.bpm);
+    const isBaking = desc.needsStretch && stretchingKeys.has(desc.cacheKey);
+    const isBaked = desc.needsStretch && Boolean(audioBufferCache.getStretchedBuffer(desc.cacheKey));
+    return { desc, isBaking, isBaked };
+  }, [selectedClipObj, project.bpm, stretchingKeys, cacheVersion]);
+
   useEffect(() => {
     const el = viewportRef.current;
     if (!el) return;
@@ -176,38 +185,30 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
     return () => observer.disconnect();
   }, []);
 
-  // クリップの現在プレビュー（ドラッグ中は未確定プレビューを表示）
-  const getDisplayClip = useCallback(
-    (trackId: string, clip: AudioClip): AudioClip => {
-      const drag = dragRef.current;
-      if (
-        drag &&
-        (drag.kind === 'move-clip' ||
-          drag.kind === 'trim-left' ||
-          drag.kind === 'trim-right') &&
-        drag.trackId === trackId &&
-        drag.clipId === clip.id
-      ) {
-        return drag.previewClip;
-      }
-      return clip;
-    },
-    []
-  );
+  const getDisplayClip = useCallback((trackId: string, clip: AudioClip): AudioClip => {
+    const drag = dragRef.current;
+    if (
+      drag &&
+      (drag.kind === 'move-clip' ||
+        drag.kind === 'trim-left' ||
+        drag.kind === 'trim-right') &&
+      drag.trackId === trackId &&
+      drag.clipId === clip.id
+    ) {
+      return drag.previewClip;
+    }
+    return clip;
+  }, []);
 
-  // オートメーションポイントの現在プレビュー
-  const getDisplayAutomation = useCallback(
-    (track: StemTrack): AutomationPoint[] => {
-      const drag = dragRef.current;
-      if (drag && drag.kind === 'drag-auto' && drag.trackId === track.id) {
-        return drag.previewPoints;
-      }
-      return track.filterAutomation;
-    },
-    []
-  );
+  const getDisplayAutomation = useCallback((track: StemTrack): AutomationPoint[] => {
+    const drag = dragRef.current;
+    if (drag && drag.kind === 'drag-auto' && drag.trackId === track.id) {
+      return drag.previewPoints;
+    }
+    return track.filterAutomation;
+  }, []);
 
-  // --- ベースCanvas描画（グリッド・ループ範囲・波形クリップ・オートメーション） ---
+  // --- ベースCanvas描画 ---
   useEffect(() => {
     const canvas = baseCanvasRef.current;
     if (!canvas) return;
@@ -219,7 +220,6 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
     canvas.height = Math.floor(totalCanvasHeight * dpr);
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
-    // 背景クリア
     ctx.fillStyle = '#0a0a0c';
     ctx.fillRect(0, 0, viewportWidth, totalCanvasHeight);
 
@@ -228,10 +228,9 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
       totalBeats,
       Math.ceil((scrollLeft + viewportWidth) / pixelsPerBeat) + 1
     );
-
     const beatToX = (b: number) => b * pixelsPerBeat - scrollLeft;
 
-    // 1. トラック背景＆交互小節シェーディング
+    // 1. トラック背景
     for (let tIdx = 0; tIdx < project.stemTracks.length; tIdx++) {
       const laneTop = RULER_HEIGHT + tIdx * TRACK_HEIGHT;
       ctx.fillStyle = tIdx % 2 === 0 ? '#111115' : '#0e0e12';
@@ -249,7 +248,7 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
       }
     }
 
-    // 2. ループ範囲の背景ハイライト
+    // 2. ループ範囲ハイライト
     if (project.loopEnabled && project.loopEndBeat > project.loopStartBeat) {
       const lx1 = beatToX(project.loopStartBeat);
       const lx2 = beatToX(project.loopEndBeat);
@@ -257,7 +256,7 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
       ctx.fillRect(lx1, RULER_HEIGHT, lx2 - lx1, totalCanvasHeight - RULER_HEIGHT);
     }
 
-    // 3. 縦グリッド線（小節・拍・1/4拍）
+    // 3. 縦グリッド線
     const showSubBeats = pixelsPerBeat >= 44;
     for (let beat = visibleStartBeat; beat <= visibleEndBeat; beat++) {
       const x = Math.round(beatToX(beat)) + 0.5;
@@ -282,7 +281,6 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
       }
     }
 
-    // トラック区切り線
     for (let tIdx = 0; tIdx <= project.stemTracks.length; tIdx++) {
       const y = RULER_HEIGHT + tIdx * TRACK_HEIGHT + 0.5;
       ctx.beginPath();
@@ -293,7 +291,7 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
       ctx.stroke();
     }
 
-    // 4. 各Stemトラックの波形クリップ描画
+    // 4. Stemクリップ波形描画（ストレッチ済みバッファがあれば自動差し替え）
     const secPerBeat = 60 / project.bpm;
 
     for (let tIdx = 0; tIdx < project.stemTracks.length; tIdx++) {
@@ -311,72 +309,100 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
         const isSelected =
           selectedClip?.trackId === track.id && selectedClip?.clipId === clip.id;
 
+        const stretchDesc = getClipStretchDescriptor(clip, project.bpm);
+        const stretchedBuf = stretchDesc.needsStretch
+          ? audioBufferCache.getStretchedBuffer(stretchDesc.cacheKey)
+          : null;
+        const isClipBaking =
+          stretchDesc.needsStretch && stretchingKeys.has(stretchDesc.cacheKey);
+
         ctx.save();
-        // クリップ領域クリッピング
         ctx.beginPath();
         ctx.roundRect(clipX, clipY, Math.max(4, clipW), clipH, 6);
         ctx.clip();
 
-        // クリップ本体背景
-        ctx.fillStyle = track.muted
-          ? 'rgba(64,64,72,0.35)'
-          : `${track.color}24`;
+        ctx.fillStyle = track.muted ? 'rgba(64,64,72,0.35)' : `${track.color}24`;
         ctx.fillRect(clipX, clipY, clipW, clipH);
 
-        // クリップ上部タイトルバー
         ctx.fillStyle = track.muted
           ? 'rgba(82,82,91,0.7)'
-          : `${track.color}cc`;
+          : clip.stretchMode === 'preserve-pitch'
+            ? '#a855f7cc'
+            : `${track.color}cc`;
         ctx.fillRect(clipX, clipY, clipW, CLIP_HEADER_HEIGHT);
 
-        // クリップ名＋BPM表示
+        // クリップタイトル＋モードバッジ
         ctx.fillStyle = '#09090b';
         ctx.font = 'bold 11px ui-monospace, SFMono-Regular, Menlo, monospace';
-        const badge = clip.sourceBpm ? ` [${clip.sourceBpm}BPM]` : '';
-        const pitchBadge =
+        const modeTag =
+          clip.stretchMode === 'preserve-pitch'
+            ? clip.formantCompensation
+              ? ' [PITCH+FMT]'
+              : ' [PITCH]'
+            : ' [NIGHTCORE]';
+        const bpmTag = clip.sourceBpm ? ` ${clip.sourceBpm}BPM` : '';
+        const pitchTag =
           clip.pitchSemitones !== 0
             ? ` ${clip.pitchSemitones > 0 ? '+' : ''}${clip.pitchSemitones}st`
             : '';
         ctx.fillText(
-          `${clip.name}${badge}${pitchBadge}`,
+          `${clip.name}${modeTag}${bpmTag}${pitchTag}`,
           Math.max(clipX + 6, 4),
           clipY + 14
         );
 
-        // キャッシュ済みピークデータによる高速波形描画
-        const buffer = audioBufferCache.getBuffer(clip.fileId);
+        const origBuffer = audioBufferCache.getBuffer(clip.fileId);
         const waveTop = clipY + CLIP_HEADER_HEIGHT + 2;
         const waveH = clipH - CLIP_HEADER_HEIGHT - 4;
         const midY = waveTop + waveH / 2;
 
-        if (buffer) {
-          const bpmRatio = clip.sourceBpm ? project.bpm / clip.sourceBpm : 1.0;
-          const pitchRatio = Math.pow(2, clip.pitchSemitones / 12);
-          const playbackRate = bpmRatio * pitchRatio;
-          const audioSecPerPixel = (1 / pixelsPerBeat) * secPerBeat * playbackRate;
-          const samplesPerPixel = audioSecPerPixel * buffer.sampleRate;
+        if (origBuffer) {
+          const useStretchedWave = Boolean(stretchedBuf);
+          const activeBuffer = stretchedBuf ?? origBuffer;
+          const speed = useStretchedWave
+            ? 1.0
+            : getClipSourceSpeed(clip, project.bpm);
+          const baseOffsetSec = useStretchedWave
+            ? clip.offsetSec / stretchDesc.rate
+            : clip.offsetSec;
 
-          const peaks = audioBufferCache.getWaveformPeaks(clip.fileId, samplesPerPixel);
+          const audioSecPerPixel = (1 / pixelsPerBeat) * secPerBeat * speed;
+          const samplesPerPixel = audioSecPerPixel * activeBuffer.sampleRate;
+
+          const peaks = useStretchedWave
+            ? audioBufferCache.getStretchedWaveformPeaks(
+                stretchDesc.cacheKey,
+                samplesPerPixel
+              )
+            : audioBufferCache.getWaveformPeaks(clip.fileId, samplesPerPixel);
+
           if (peaks) {
             const drawStartX = Math.max(0, Math.floor(clipX));
             const drawEndX = Math.min(viewportWidth, Math.ceil(clipX + clipW));
             const halfAmp = (waveH / 2) * 0.92;
 
-            ctx.fillStyle = track.muted ? '#71717a' : track.color;
+            ctx.fillStyle = track.muted
+              ? '#71717a'
+              : isClipBaking
+                ? 'rgba(168, 85, 247, 0.45)'
+                : clip.stretchMode === 'preserve-pitch'
+                  ? '#c084fc'
+                  : track.color;
+
             for (let px = drawStartX; px < drawEndX; px++) {
               const beatOffset = (px - clipX) / pixelsPerBeat;
-              const sec0 = clip.offsetSec + beatOffset * secPerBeat * playbackRate;
+              const sec0 = baseOffsetSec + beatOffset * secPerBeat * speed;
               const sec1 = sec0 + audioSecPerPixel;
-              if (sec0 >= buffer.duration) break;
+              if (sec0 >= activeBuffer.duration) break;
               if (sec1 < 0) continue;
 
               const idx0 = Math.max(
                 0,
-                Math.floor((sec0 * buffer.sampleRate) / peaks.samplesPerPeak)
+                Math.floor((sec0 * activeBuffer.sampleRate) / peaks.samplesPerPeak)
               );
               const idx1 = Math.min(
                 peaks.length - 1,
-                Math.floor((sec1 * buffer.sampleRate) / peaks.samplesPerPeak)
+                Math.floor((sec1 * activeBuffer.sampleRate) / peaks.samplesPerPeak)
               );
 
               let lo = 0;
@@ -392,26 +418,36 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
             }
           }
         } else {
-          // 音声未読込（JSONインポート直後など）のフォールバック表示
           ctx.fillStyle = 'rgba(255,255,255,0.45)';
           ctx.font = '11px sans-serif';
           ctx.fillText('音声未キャッシュ（WAVを再読込してください）', clipX + 8, midY + 4);
         }
 
-        // 中央ゼロライン
+        // ベイク処理中オーバーレイ表示
+        if (isClipBaking) {
+          ctx.fillStyle = 'rgba(15, 10, 28, 0.72)';
+          ctx.fillRect(clipX, waveTop, clipW, waveH);
+          ctx.fillStyle = '#e9d5ff';
+          ctx.font = 'bold 11px sans-serif';
+          ctx.fillText('タイムストレッチ処理中...', Math.max(clipX + 10, 8), midY + 4);
+        }
+
         ctx.fillStyle = 'rgba(255,255,255,0.12)';
         ctx.fillRect(clipX, midY, clipW, 1);
 
         ctx.restore();
 
-        // クリップ枠線＆選択ハイライト
+        // クリップ枠線
         ctx.beginPath();
         ctx.roundRect(clipX + 0.5, clipY + 0.5, Math.max(4, clipW) - 1, clipH - 1, 6);
-        ctx.strokeStyle = isSelected ? '#ffffff' : `${track.color}aa`;
+        ctx.strokeStyle = isSelected
+          ? '#ffffff'
+          : clip.stretchMode === 'preserve-pitch'
+            ? '#a855f7cc'
+            : `${track.color}aa`;
         ctx.lineWidth = isSelected ? 2 : 1;
         ctx.stroke();
 
-        // 左右トリムハンドル視覚ヒント（選択時）
         if (isSelected && clipW >= 18) {
           ctx.fillStyle = 'rgba(255,255,255,0.85)';
           ctx.fillRect(clipX + 2, clipY + clipH / 2 - 10, 3, 20);
@@ -419,7 +455,7 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
         }
       }
 
-      // 5. フィルターオートメーションの折れ線グラフ重ね描画（filterEnabled === true）
+      // 5. フィルターオートメーション描画
       if (track.filterEnabled) {
         const points = [...getDisplayAutomation(track)].sort((a, b) => a.beat - b.beat);
         const defaultFreq = track.filterType === 'highpass' ? MIN_FREQ : MAX_FREQ;
@@ -429,7 +465,6 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
             ? 'rgba(251, 191, 36, 0.10)'
             : 'rgba(52, 211, 153, 0.10)';
 
-        // 対数周波数ガイドライン（20k / 2k / 200 / 20Hz）
         const guideFreqs = [20000, 2000, 200, 20];
         ctx.font = '9px ui-monospace, monospace';
         for (const gf of guideFreqs) {
@@ -445,7 +480,6 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
           ctx.fillText(formatFreq(gf), viewportWidth - 36, gy - 2);
         }
 
-        // 折れ線パス算出（ビューポート端まで水平延長）
         const polyCoords: Array<{ x: number; y: number }> = [];
         if (points.length === 0) {
           const yDef = freqToY(defaultFreq, laneTop, TRACK_HEIGHT);
@@ -453,9 +487,7 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
         } else {
           const firstX = beatToX(points[0].beat);
           const firstY = freqToY(points[0].frequency, laneTop, TRACK_HEIGHT);
-          if (firstX > 0) {
-            polyCoords.push({ x: 0, y: firstY });
-          }
+          if (firstX > 0) polyCoords.push({ x: 0, y: firstY });
           for (const pt of points) {
             polyCoords.push({
               x: beatToX(pt.beat),
@@ -465,12 +497,9 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
           const last = points[points.length - 1];
           const lastX = beatToX(last.beat);
           const lastY = freqToY(last.frequency, laneTop, TRACK_HEIGHT);
-          if (lastX < viewportWidth) {
-            polyCoords.push({ x: viewportWidth, y: lastY });
-          }
+          if (lastX < viewportWidth) polyCoords.push({ x: viewportWidth, y: lastY });
         }
 
-        // カット領域の半透明シェーディング
         if (polyCoords.length >= 2) {
           ctx.beginPath();
           ctx.moveTo(polyCoords[0].x, polyCoords[0].y);
@@ -485,7 +514,6 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
           ctx.fillStyle = shadeColor;
           ctx.fill();
 
-          // 折れ線本体
           ctx.beginPath();
           ctx.moveTo(polyCoords[0].x, polyCoords[0].y);
           for (let i = 1; i < polyCoords.length; i++) {
@@ -496,7 +524,6 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
           ctx.stroke();
         }
 
-        // 制御ポイント描画
         points.forEach((pt, idx) => {
           const px = beatToX(pt.beat);
           if (px < -12 || px > viewportWidth + 12) return;
@@ -506,7 +533,13 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
             hoverRef.current.hoveredAuto?.pointIndex === idx;
 
           ctx.beginPath();
-          ctx.arc(px, py, isHovered ? AUTO_POINT_RADIUS + 2 : AUTO_POINT_RADIUS, 0, Math.PI * 2);
+          ctx.arc(
+            px,
+            py,
+            isHovered ? AUTO_POINT_RADIUS + 2 : AUTO_POINT_RADIUS,
+            0,
+            Math.PI * 2
+          );
           ctx.fillStyle = isHovered ? '#ffffff' : curveColor;
           ctx.fill();
           ctx.strokeStyle = '#09090b';
@@ -516,11 +549,10 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
       }
     }
 
-    // 6. 上部ルーラー描画
+    // 6. 上部ルーラー
     ctx.fillStyle = '#141419';
     ctx.fillRect(0, 0, viewportWidth, RULER_HEIGHT);
 
-    // ループ範囲バー（ルーラー上）
     if (project.loopEnabled && project.loopEndBeat > project.loopStartBeat) {
       const lx1 = beatToX(project.loopStartBeat);
       const lx2 = beatToX(project.loopEndBeat);
@@ -554,7 +586,7 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
     ctx.strokeStyle = '#2e2e38';
     ctx.stroke();
 
-    // 7. オートメーションホバー／ドラッグ中の周波数ツールチップ
+    // 7. 周波数ツールチップ
     const tip = hoverRef.current.autoTooltip;
     if (tip) {
       const label = `B${tip.beat.toFixed(2)} | ${formatFreq(tip.frequency)}`;
@@ -580,13 +612,14 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
     pixelsPerBeat,
     selectedClip,
     cacheVersion,
+    stretchingKeys,
     renderTick,
     totalBeats,
     getDisplayClip,
     getDisplayAutomation,
   ]);
 
-  // --- オーバーレイCanvas：60fps赤線再生ヘッド描画 ---
+  // --- オーバーレイCanvas：60fps赤線再生ヘッド ---
   useEffect(() => {
     const canvas = playheadCanvasRef.current;
     if (!canvas) return;
@@ -606,7 +639,6 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
       const x = beat * pixelsPerBeat - scrollLeft;
 
       if (x >= -8 && x <= viewportWidth + 8) {
-        // 赤線本体
         ctx.beginPath();
         ctx.moveTo(x + 0.5, 0);
         ctx.lineTo(x + 0.5, totalCanvasHeight);
@@ -614,7 +646,6 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
         ctx.lineWidth = 1.5;
         ctx.stroke();
 
-        // ルーラー上の三角ヘッド
         ctx.beginPath();
         ctx.moveTo(x - 6, 0);
         ctx.lineTo(x + 6, 0);
@@ -630,7 +661,6 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
     return () => cancelAnimationFrame(rafId);
   }, [viewportWidth, totalCanvasHeight, pixelsPerBeat, scrollLeft]);
 
-  // 座標からローカル(x, y, beat, trackIndex)を算出
   const getCanvasCoords = (e: React.PointerEvent | React.MouseEvent) => {
     const rect = baseCanvasRef.current!.getBoundingClientRect();
     const x = e.clientX - rect.left;
@@ -641,7 +671,6 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
     return { x, y, beat, trackIndex };
   };
 
-  // ヒットテスト（オートメーション点 > クリップ端 > クリップ本体 > オートメーション曲線）
   const hitTest = (x: number, y: number, trackIndex: number) => {
     if (trackIndex < 0 || trackIndex >= project.stemTracks.length) {
       return { type: 'none' as const };
@@ -650,7 +679,6 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
     const laneTop = RULER_HEIGHT + trackIndex * TRACK_HEIGHT;
     const beatToX = (b: number) => b * pixelsPerBeat - scrollLeft;
 
-    // 1. 既存オートメーションポイント（filterEnabled時は最優先）
     if (track.filterEnabled) {
       const points = getDisplayAutomation(track);
       for (let i = 0; i < points.length; i++) {
@@ -662,12 +690,10 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
       }
     }
 
-    // 2. Auto編集モードがONかつフィルター有効ならトラック全域をオートメーション追加優先
     if (track.filterEnabled && autoEditMode) {
       return { type: 'auto-add' as const, track, laneTop };
     }
 
-    // 3. クリップのヒットテスト（後ろに並んでいるものを上層として優先）
     const clipY = laneTop + CLIP_TOP_PAD;
     const clipH = TRACK_HEIGHT - CLIP_TOP_PAD - CLIP_BOTTOM_PAD;
     if (y >= clipY && y <= clipY + clipH) {
@@ -676,7 +702,6 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
         const cx1 = beatToX(clip.startBeat);
         const cx2 = cx1 + clip.durationBeats * pixelsPerBeat;
         if (x >= cx1 - 2 && x <= cx2 + 2) {
-          // フィルター有効時、クリップタイトルバーより下かつ曲線付近(10px以内)ならオートメーション追加
           if (track.filterEnabled && y > clipY + CLIP_HEADER_HEIGHT) {
             const points = [...track.filterAutomation].sort((a, b) => a.beat - b.beat);
             const defaultFreq = track.filterType === 'highpass' ? MIN_FREQ : MAX_FREQ;
@@ -702,7 +727,6 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
       }
     }
 
-    // 4. フィルター有効なトラックの空き領域クリックでポイント追加
     if (track.filterEnabled) {
       return { type: 'auto-add' as const, track, laneTop };
     }
@@ -711,10 +735,9 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
   };
 
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (e.button === 2) return; // 右クリックはonContextMenuで処理
+    if (e.button === 2) return;
     const { x, y, beat, trackIndex } = getCanvasCoords(e);
 
-    // ルーラークリック：シーク開始
     if (y < RULER_HEIGHT) {
       const targetBeat = snapValue(beat, snapBeats, e.altKey);
       onSeek(targetBeat);
@@ -840,9 +863,7 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
         nextCursor = 'grab';
         nextHoveredAuto = { trackId: hit.track.id, pointIndex: hit.pointIndex };
         const pt = hit.track.filterAutomation[hit.pointIndex];
-        if (pt) {
-          nextTooltip = { x, y, beat: pt.beat, frequency: pt.frequency };
-        }
+        if (pt) nextTooltip = { x, y, beat: pt.beat, frequency: pt.frequency };
       } else if (hit.type === 'auto-add') {
         nextCursor = 'crosshair';
       } else if (hit.type === 'clip-left' || hit.type === 'clip-right') {
@@ -863,13 +884,10 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
         hoveredAuto: nextHoveredAuto,
         autoTooltip: nextTooltip,
       };
-      if (changed || nextTooltip) {
-        setRenderTick((t) => t + 1);
-      }
+      if (changed || nextTooltip) setRenderTick((t) => t + 1);
       return;
     }
 
-    // ドラッグ中の更新処理
     if (drag.kind === 'seek') {
       onSeek(snapValue(beat, snapBeats, e.altKey));
       return;
@@ -893,15 +911,13 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
     if (drag.kind === 'trim-left') {
       const orig = drag.originClip;
       const secPerBeat = 60 / project.bpm;
-      const bpmRatio = orig.sourceBpm ? project.bpm / orig.sourceBpm : 1.0;
-      const playbackRate = bpmRatio * Math.pow(2, orig.pitchSemitones / 12);
+      const sourceSpeed = getClipSourceSpeed(orig, project.bpm);
 
       const rawStart = orig.startBeat + (beat - drag.pointerStartBeat);
       const snappedStart = snapValue(rawStart, snapBeats, e.altKey);
       let delta = snappedStart - orig.startBeat;
 
-      // offsetSec >= 0 かつ durationBeats >= MIN_CLIP_BEATS かつ startBeat >= 0 にクランプ
-      const minDeltaByOffset = -orig.offsetSec / (secPerBeat * playbackRate);
+      const minDeltaByOffset = -orig.offsetSec / (secPerBeat * sourceSpeed);
       const minDeltaByTimeline = -orig.startBeat;
       const minDelta = Math.max(minDeltaByOffset, minDeltaByTimeline);
       const maxDelta = orig.durationBeats - MIN_CLIP_BEATS;
@@ -911,7 +927,7 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
         ...orig,
         startBeat: orig.startBeat + delta,
         durationBeats: orig.durationBeats - delta,
-        offsetSec: Math.max(0, orig.offsetSec + delta * secPerBeat * playbackRate),
+        offsetSec: Math.max(0, orig.offsetSec + delta * secPerBeat * sourceSpeed),
       };
       setRenderTick((t) => t + 1);
       return;
@@ -921,13 +937,12 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
       const orig = drag.originClip;
       const buffer = audioBufferCache.getBuffer(orig.fileId);
       const secPerBeat = 60 / project.bpm;
-      const bpmRatio = orig.sourceBpm ? project.bpm / orig.sourceBpm : 1.0;
-      const playbackRate = bpmRatio * Math.pow(2, orig.pitchSemitones / 12);
+      const sourceSpeed = getClipSourceSpeed(orig, project.bpm);
 
       const maxDurByBuffer = buffer
         ? Math.max(
             MIN_CLIP_BEATS,
-            (buffer.duration - orig.offsetSec) / playbackRate / secPerBeat
+            (buffer.duration - orig.offsetSec) / sourceSpeed / secPerBeat
           )
         : totalBeats;
       const maxDur = Math.min(maxDurByBuffer, totalBeats - orig.startBeat);
@@ -954,10 +969,9 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
       );
       const nextFreq = yToFreq(y, laneTop, TRACK_HEIGHT);
 
-      const nextPoints = drag.previewPoints.map((p, idx) =>
+      drag.previewPoints = drag.previewPoints.map((p, idx) =>
         idx === drag.pointIndex ? { beat: snappedBeat, frequency: nextFreq } : p
       );
-      drag.previewPoints = nextPoints;
       hoverRef.current = {
         cursor: 'grabbing',
         hoveredAuto: { trackId: drag.trackId, pointIndex: drag.pointIndex },
@@ -989,7 +1003,6 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
     setRenderTick((t) => t + 1);
   };
 
-  // 右クリックでオートメーションポイントを削除
   const handleContextMenu = (e: React.MouseEvent<HTMLCanvasElement>) => {
     e.preventDefault();
     const { x, y, trackIndex } = getCanvasCoords(e);
@@ -1003,7 +1016,6 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
     }
   };
 
-  // ホイール操作（Ctrl+ホイールでカーソル位置基準ズーム、それ以外は横スクロール）
   const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
     if (e.ctrlKey || e.metaKey) {
       e.preventDefault();
@@ -1014,14 +1026,14 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
       return;
     }
 
-    const delta = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.shiftKey ? e.deltaY : 0;
+    const delta =
+      Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.shiftKey ? e.deltaY : 0;
     if (delta !== 0) {
       e.preventDefault();
       onScrollLeftChange(scrollLeft + delta);
     }
   };
 
-  // 選択中クリップの分割・複製・削除
   const handleSplitSelected = useCallback(() => {
     if (!selectedClipObj) return;
     const currentBeat = audioEngine.getCurrentBeat();
@@ -1050,7 +1062,7 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
     onStatusMessage('クリップを削除しました。');
   }, [selectedClipObj, removeClip, onSelectClip, onStatusMessage]);
 
-  // クリップ編集キーボードショートカット（S / Ctrl+D / Delete）
+  // クリップ編集キーボードショートカット（S / Ctrl+D / Delete / Backspace）
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
@@ -1058,7 +1070,8 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
         target &&
         (target.tagName === 'INPUT' ||
           target.tagName === 'TEXTAREA' ||
-          target.tagName === 'SELECT')
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
       ) {
         return;
       }
@@ -1067,7 +1080,7 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
       if (e.key === 'Delete' || e.key === 'Backspace') {
         e.preventDefault();
         handleDeleteSelected();
-      } else if ((e.key === 's' || e.key === 'S') && !e.ctrlKey && !e.metaKey) {
+      } else if ((e.key === 's' || e.key === 'S') && !e.ctrlKey && !e.metaKey && !e.altKey) {
         e.preventDefault();
         handleSplitSelected();
       } else if ((e.key === 'd' || e.key === 'D') && (e.ctrlKey || e.metaKey)) {
@@ -1084,7 +1097,6 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
       {/* タイムライン上部ツールバー */}
       <div className="px-3 py-2 bg-neutral-900 border-b border-neutral-800 flex flex-wrap items-center justify-between gap-2 text-xs">
         <div className="flex flex-wrap items-center gap-2">
-          {/* スナップ切替 */}
           <div className="flex items-center gap-1 bg-neutral-950 border border-neutral-800 rounded p-0.5">
             <span className="text-[10px] text-neutral-400 px-1.5">Snap</span>
             <button
@@ -1112,7 +1124,6 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
             Alt押下でスナップ解除
           </span>
 
-          {/* オートメーション編集優先モード */}
           <button
             onClick={() => setAutoEditMode((v) => !v)}
             className={`px-2.5 py-1 rounded border text-[11px] font-semibold transition-colors ${
@@ -1127,7 +1138,6 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
 
           <div className="w-px h-4 bg-neutral-800" />
 
-          {/* クリップ操作ボタン */}
           <button
             onClick={handleSplitSelected}
             disabled={!selectedClipObj}
@@ -1148,13 +1158,12 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
             onClick={handleDeleteSelected}
             disabled={!selectedClipObj}
             className="px-2 py-1 rounded bg-neutral-800 hover:bg-red-900/70 disabled:opacity-40 text-red-300 border border-neutral-700"
-            title="選択クリップを削除 (Delete)"
+            title="選択クリップを削除 (Delete / Backspace)"
           >
             削除
           </button>
         </div>
 
-        {/* ズームスライダー */}
         <div className="flex items-center gap-2">
           <span className="text-[11px] text-neutral-400">Zoom</span>
           <input
@@ -1172,12 +1181,86 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
         </div>
       </div>
 
-      {/* 選択中クリップのパラメータインスペクター行 */}
+      {/* 選択中クリップのインスペクター（ストレッチモード・フォルマント補正・BPM・ピッチ等） */}
       {selectedClipObj && (
-        <div className="px-3 py-1.5 bg-neutral-950/90 border-b border-neutral-800 flex flex-wrap items-center gap-3 text-xs">
-          <span className="font-mono font-bold text-pink-300 truncate max-w-[200px]">
+        <div className="px-3 py-2 bg-neutral-950/90 border-b border-neutral-800 flex flex-wrap items-center gap-3 text-xs">
+          <span className="font-mono font-bold text-pink-300 truncate max-w-[180px]">
             選択中: {selectedClipObj.clip.name}
           </span>
+
+          {/* Stretch Mode 切替（Nightcore vs 音程維持） */}
+          <div className="flex items-center gap-0.5 bg-neutral-900 border border-neutral-700 rounded p-0.5">
+            <button
+              type="button"
+              onClick={() =>
+                updateClip(selectedClipObj.track.id, selectedClipObj.clip.id, {
+                  stretchMode: 'repitch',
+                })
+              }
+              className={`px-2 py-0.5 rounded text-[11px] font-semibold transition-colors ${
+                selectedClipObj.clip.stretchMode === 'repitch'
+                  ? 'bg-pink-600 text-white'
+                  : 'text-neutral-400 hover:text-neutral-200'
+              }`}
+              title="速度に比例してピッチも上がるNightcoreモード（低負荷・即時反映）"
+            >
+              Repitch (Nightcore)
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                updateClip(selectedClipObj.track.id, selectedClipObj.clip.id, {
+                  stretchMode: 'preserve-pitch',
+                  formantCompensation:
+                    selectedClipObj.clip.formantCompensation ??
+                    selectedClipObj.track.id === 'stem-vocal',
+                })
+              }
+              className={`px-2 py-0.5 rounded text-[11px] font-semibold transition-colors ${
+                selectedClipObj.clip.stretchMode === 'preserve-pitch'
+                  ? 'bg-violet-600 text-white'
+                  : 'text-neutral-400 hover:text-neutral-200'
+              }`}
+              title="Signalsmith Stretch WASMで音程を維持したままBPM同期"
+            >
+              音程維持 (WASM)
+            </button>
+          </div>
+
+          {/* ボーカル向けフォルマント補正 ON/OFF */}
+          {selectedClipObj.clip.stretchMode === 'preserve-pitch' && (
+            <label
+              className="flex items-center gap-1.5 px-2 py-0.5 rounded border border-violet-800/70 bg-violet-950/40 cursor-pointer select-none"
+              title="ピッチ変更時の声質（声道共鳴）の違和感を軽減します（ボーカル推奨）"
+            >
+              <input
+                type="checkbox"
+                checked={Boolean(selectedClipObj.clip.formantCompensation)}
+                onChange={(e) =>
+                  updateClip(selectedClipObj.track.id, selectedClipObj.clip.id, {
+                    formantCompensation: e.target.checked,
+                  })
+                }
+                className="accent-violet-500"
+              />
+              <span className="text-[11px] text-violet-200 font-semibold">
+                フォルマント補正
+              </span>
+            </label>
+          )}
+
+          {/* ベイク状態バッジ */}
+          {selectedClipStretchInfo?.isBaking && (
+            <span className="text-[11px] font-semibold text-violet-300 animate-pulse">
+              タイムストレッチ処理中...
+            </span>
+          )}
+          {selectedClipStretchInfo?.isBaked && !selectedClipStretchInfo.isBaking && (
+            <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-emerald-950/60 border border-emerald-800 text-emerald-300">
+              ベイク済 ({selectedClipStretchInfo.desc.rate.toFixed(2)}x)
+            </span>
+          )}
+
           <label className="flex items-center gap-1">
             <span className="text-neutral-400">原曲BPM</span>
             <input
@@ -1195,6 +1278,7 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
               className="w-16 px-1.5 py-0.5 bg-neutral-900 border border-neutral-700 rounded font-mono text-center"
             />
           </label>
+
           <label className="flex items-center gap-1">
             <span className="text-neutral-400">頭出し(秒)</span>
             <input
@@ -1210,6 +1294,7 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
               className="w-16 px-1.5 py-0.5 bg-neutral-900 border border-neutral-700 rounded font-mono text-center"
             />
           </label>
+
           <label className="flex items-center gap-1">
             <span className="text-neutral-400">Pitch</span>
             <input
@@ -1220,12 +1305,13 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
               value={selectedClipObj.clip.pitchSemitones}
               onChange={(e) =>
                 updateClip(selectedClipObj.track.id, selectedClipObj.clip.id, {
-                  pitchSemitones: Number(e.target.value) || 0,
+                  pitchSemitones: Math.max(-12, Math.min(12, Number(e.target.value) || 0)),
                 })
               }
               className="w-12 px-1 py-0.5 bg-neutral-900 border border-neutral-700 rounded font-mono text-center"
             />
           </label>
+
           <label className="flex items-center gap-1">
             <span className="text-neutral-400">Gain</span>
             <input
@@ -1245,6 +1331,7 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
               {Math.round(selectedClipObj.clip.gain * 100)}%
             </span>
           </label>
+
           <span className="ml-auto font-mono text-[11px] text-neutral-500">
             Start: {selectedClipObj.clip.startBeat.toFixed(2)} / Len:{' '}
             {selectedClipObj.clip.durationBeats.toFixed(2)}拍
@@ -1252,14 +1339,12 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
         </div>
       )}
 
-      {/* メイン領域：左トラックヘッダー ＋ 右Canvas */}
+      {/* メイン領域 */}
       <div className="flex select-none">
-        {/* 左カラム：Stemトラックヘッダー */}
         <div
           style={{ width: TIMELINE_HEADER_WIDTH }}
           className="shrink-0 bg-neutral-900 border-r border-neutral-800"
         >
-          {/* ルーラー左空白 */}
           <div
             style={{ height: RULER_HEIGHT }}
             className="px-2.5 flex items-center justify-between border-b border-neutral-800 bg-neutral-950/60 text-[10px] font-mono text-neutral-500"
@@ -1274,7 +1359,6 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
               style={{ height: TRACK_HEIGHT }}
               className="px-2.5 py-2 border-b border-neutral-800 flex flex-col justify-between"
             >
-              {/* 1行目：名前・WAV追加・M/S */}
               <div className="flex items-center justify-between gap-1">
                 <div className="flex items-center gap-1.5 min-w-0">
                   <span
@@ -1312,7 +1396,6 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
                 </div>
               </div>
 
-              {/* 2行目：Vol / Ducking */}
               <div className="grid grid-cols-2 gap-2 text-[10px] text-neutral-400">
                 <label className="flex items-center gap-1">
                   <span className="w-5">Vol</span>
@@ -1346,7 +1429,6 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
                 </label>
               </div>
 
-              {/* 3行目：Filter ON/OFF・HPF/LPF・クリア */}
               <div className="flex items-center justify-between gap-1 text-[10px]">
                 <div className="flex items-center gap-1">
                   <button
@@ -1397,7 +1479,6 @@ export const TimelineCanvas: React.FC<TimelineCanvasProps> = ({
           ))}
         </div>
 
-        {/* 右カラム：2層HTML5 Canvas */}
         <div
           ref={viewportRef}
           onWheel={handleWheel}

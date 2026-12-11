@@ -13,6 +13,7 @@ export interface AudioClip {
   sourceBpm: number | null; // nullの場合はストレッチ無し（単発FX等）
   stretchMode: StretchMode;
   pitchSemitones: number; // 追加ピッチ調整 (-12 ~ +12)
+  formantCompensation?: boolean; // preserve-pitch時のボーカル向けフォルマント補正
   startBeat: number; // タイムライン上の開始拍
   offsetSec: number; // 元音源の開始トリム位置（秒）
   durationBeats: number; // タイムライン上の長さ（拍）
@@ -35,14 +36,14 @@ export interface StemTrack {
 }
 
 export interface KickStep {
-  beat: number; // 拍位置（0.5刻み等で裏打ち/ロール可）
-  semitoneOffset: number; // ピッチ変化 (-12 ~ +12)
-  velocity: number; // 0 ~ 1
+  beat: number;
+  semitoneOffset: number;
+  velocity: number;
 }
 
 export interface KickTrack {
-  kickFileId: string | null; // 自作キックWAVのID
-  punchFileId: string | null; // 任意：パンチ分離書き出し対応用（ピッチ固定で同時発音）
+  kickFileId: string | null;
+  punchFileId: string | null;
   volume: number;
   muted: boolean;
   solo: boolean;
@@ -101,15 +102,15 @@ export interface VocalChopTrack {
 
 export interface MasterSettings {
   volume: number;
-  clipperDrive: number; // 1.0 ~ 4.0
-  limiterThresholdDb: number; // 例: -0.5 dB
+  clipperDrive: number;
+  limiterThresholdDb: number;
 }
 
 export interface RemixProject {
   version: number;
   name: string;
-  bpm: number; // デフォルト 200
-  totalBars: number; // デフォルト 64 (256拍)
+  bpm: number;
+  totalBars: number;
   loopEnabled: boolean;
   loopStartBeat: number;
   loopEndBeat: number;

@@ -1,6 +1,7 @@
 import type { AutomationPoint, RemixProject, StemTrack } from '../types/project';
 import type { AudioBufferCache } from './AudioBufferCache';
 import { scheduleBuiltinEvents } from './SynthPresets';
+import { getClipStretchDescriptor } from './TimeStretch';
 import { scheduleVocalChopTrack } from './VocalChopEngine';
 
 export interface ScheduleOptions {
@@ -10,25 +11,22 @@ export interface ScheduleOptions {
   endBeat: number;
   /** AudioContext上の基準開始時刻（秒）。Offline時は0 */
   baseTime: number;
+  /** 任意の接続先ノード（リアルタイム再生時のメーターバス用。省略時は ctx.destination） */
+  destinationNode?: AudioNode;
 }
 
 export interface ScheduledGraphHandle {
-  /** 停止時に全ソースを安全に止めるためのリスト */
   sources: AudioScheduledSourceNode[];
-  /** マスター出力ノード（レベルメーター接続用） */
   masterGain: GainNode;
   stopAll: () => void;
 }
 
-const FADE_SEC = 0.004; // クリックノイズ防止用の4msフェード
+const FADE_SEC = 0.004;
 const MIN_FILTER_HZ = 20;
 const MAX_FILTER_HZ = 20000;
 
 const clampFreq = (f: number) => Math.max(MIN_FILTER_HZ, Math.min(MAX_FILTER_HZ, f));
 
-/**
- * 対数スケール上で指定拍のフィルター周波数を補間算出
- */
 function sampleAutomationFrequency(
   sortedPoints: AutomationPoint[],
   beat: number,
@@ -54,9 +52,6 @@ function sampleAutomationFrequency(
   return defaultFreq;
 }
 
-/**
- * ハード〜ソフトクリッパー用のWaveShaperカーブ生成
- */
 function createClipperCurve(drive: number): Float32Array<ArrayBuffer> {
   const samples = 4096;
   const curve = new Float32Array(new ArrayBuffer(samples * 4));
@@ -70,9 +65,6 @@ function createClipperCurve(drive: number): Float32Array<ArrayBuffer> {
   return curve;
 }
 
-/**
- * キックが鳴る拍に完全同期したダッキングエンベロープをGainNodeへスケジュール
- */
 export function scheduleDuckingEnvelope(
   gainParam: AudioParam,
   kickBeats: number[],
@@ -138,9 +130,6 @@ export function scheduleDuckingEnvelope(
   }
 }
 
-/**
- * Stemトラックのフィルターオートメーションをスケジュール（再生＆WAV書出共通）
- */
 function scheduleFilterAutomation(
   filter: BiquadFilterNode,
   track: StemTrack,
@@ -197,9 +186,6 @@ function scheduleFilterAutomation(
   }
 }
 
-/**
- * プロジェクト全体の音声グラフを構築・スケジュールする中核関数
- */
 export function scheduleProjectGraph(
   ctx: BaseAudioContext,
   project: RemixProject,
@@ -208,7 +194,7 @@ export function scheduleProjectGraph(
 ): ScheduledGraphHandle {
   const sources: AudioScheduledSourceNode[] = [];
   const secPerBeat = 60 / project.bpm;
-  const { startBeat, endBeat, baseTime } = options;
+  const { startBeat, endBeat, baseTime, destinationNode } = options;
 
   // --- 1. マスターバス構築（Clipper -> Limiter -> MasterGain -> Destination） ---
   const masterInput = ctx.createGain();
@@ -231,9 +217,8 @@ export function scheduleProjectGraph(
   masterInput.connect(clipper);
   clipper.connect(limiter);
   limiter.connect(masterGain);
-  masterGain.connect(ctx.destination);
+  masterGain.connect(destinationNode ?? ctx.destination);
 
-  // Solo判定
   const anySolo =
     project.kickTrack.solo ||
     project.stemTracks.some((t) => t.solo) ||
@@ -244,7 +229,6 @@ export function scheduleProjectGraph(
     return !muted;
   };
 
-  // ダッキング基準拍（キックが実際に鳴る拍リスト）
   const activeKickBeats =
     !project.kickTrack.muted && project.kickTrack.steps.length > 0
       ? Array.from(new Set(project.kickTrack.steps.map((s) => s.beat))).sort(
@@ -252,7 +236,7 @@ export function scheduleProjectGraph(
         )
       : [];
 
-  // --- 2. Stemトラックのスケジュール ---
+  // --- 2. Stemトラックのスケジュール（Phase 5: preserve-pitch ストレッチ済みバッファ対応） ---
   for (const track of project.stemTracks) {
     if (!isTrackAudible(track.muted, track.solo)) continue;
 
@@ -287,29 +271,49 @@ export function scheduleProjectGraph(
       const clipEndBeat = clip.startBeat + clip.durationBeats;
       if (clipEndBeat <= startBeat || clip.startBeat >= endBeat) continue;
 
-      const buffer = cache.getBuffer(clip.fileId);
-      if (!buffer) continue;
+      const origBuffer = cache.getBuffer(clip.fileId);
+      if (!origBuffer) continue;
 
       const playStartBeat = Math.max(startBeat, clip.startBeat);
       const playEndBeat = Math.min(endBeat, clipEndBeat);
       const playDurationSec = (playEndBeat - playStartBeat) * secPerBeat;
       if (playDurationSec <= 0.001) continue;
 
-      const bpmRatio = clip.sourceBpm ? project.bpm / clip.sourceBpm : 1.0;
-      const pitchRatio = Math.pow(2, clip.pitchSemitones / 12);
-      const playbackRate = bpmRatio * pitchRatio;
-
       const skippedTimelineSec = (playStartBeat - clip.startBeat) * secPerBeat;
-      const bufferOffsetSec = clip.offsetSec + skippedTimelineSec * playbackRate;
-      if (bufferOffsetSec >= buffer.duration) continue;
+      const stretchDesc = getClipStretchDescriptor(clip, project.bpm);
+      const stretchedBuffer = stretchDesc.needsStretch
+        ? cache.getStretchedBuffer(stretchDesc.cacheKey)
+        : null;
+
+      let bufferToPlay: AudioBuffer;
+      let playbackRate: number;
+      let bufferOffsetSec: number;
+
+      if (stretchedBuffer) {
+        // ベイク済みストレッチバッファを使用（時間・ピッチ共に反映済み）
+        bufferToPlay = stretchedBuffer;
+        playbackRate = 1.0;
+        bufferOffsetSec = clip.offsetSec / stretchDesc.rate + skippedTimelineSec;
+      } else {
+        // repitch（Nightcore）またはベイク処理中のフォールバック再生
+        const bpmRatio = clip.sourceBpm ? project.bpm / clip.sourceBpm : 1.0;
+        const pitchRatio = Math.pow(2, clip.pitchSemitones / 12);
+        bufferToPlay = origBuffer;
+        playbackRate =
+          clip.stretchMode === 'preserve-pitch' ? bpmRatio : bpmRatio * pitchRatio;
+        bufferOffsetSec = clip.offsetSec + skippedTimelineSec * playbackRate;
+      }
+
+      if (bufferOffsetSec >= bufferToPlay.duration) continue;
 
       const when = baseTime + (playStartBeat - startBeat) * secPerBeat;
       const maxRemainingTimelineSec =
-        (buffer.duration - bufferOffsetSec) / playbackRate;
+        (bufferToPlay.duration - bufferOffsetSec) / playbackRate;
       const actualPlaySec = Math.min(playDurationSec, maxRemainingTimelineSec);
+      if (actualPlaySec <= 0.001) continue;
 
       const src = ctx.createBufferSource();
-      src.buffer = buffer;
+      src.buffer = bufferToPlay;
       src.playbackRate.value = playbackRate;
 
       const clipGain = ctx.createGain();
@@ -328,7 +332,7 @@ export function scheduleProjectGraph(
     }
   }
 
-  // --- 3. Kick専用トラックのスケジュール（モノフォニック発音＋パンチ分離対応） ---
+  // --- 3. Kick専用トラック ---
   const kickTrack = project.kickTrack;
   if (isTrackAudible(kickTrack.muted, kickTrack.solo)) {
     const tailBuffer = cache.getBuffer(kickTrack.kickFileId);
@@ -387,7 +391,7 @@ export function scheduleProjectGraph(
     }
   }
 
-  // --- 4. Builtin Synth / FX トラックのスケジュール ---
+  // --- 4. Builtin Synth / FX トラック ---
   const builtinTrack = project.builtinTrack;
   if (
     isTrackAudible(builtinTrack.muted, false) &&
@@ -419,7 +423,7 @@ export function scheduleProjectGraph(
     );
   }
 
-  // --- 5. Vocal Chop 専用トラックのスケジュール（Phase 4: HPF250Hz〜 -> 強コンプ -> 深めIRリバーブ -> 拍同期ダッキング） ---
+  // --- 5. Vocal Chop 専用トラック ---
   const vocalChopTrack = project.vocalChopTrack;
   if (
     isTrackAudible(vocalChopTrack.muted, vocalChopTrack.solo) &&

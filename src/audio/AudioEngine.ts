@@ -3,11 +3,28 @@ import { audioBufferCache } from './AudioBufferCache';
 import { scheduleProjectGraph, type ScheduledGraphHandle } from './RenderGraph';
 import { triggerVocalSlicePreview } from './VocalChopEngine';
 
+export interface MasterMeterLevels {
+  peakL: number;
+  peakR: number;
+  clipped: boolean;
+}
+
+const METER_FFT_SIZE = 1024;
+const CLIP_THRESHOLD = 0.992;
+
 export class AudioEngine {
   private ctx: AudioContext | null = null;
   private activeHandle: ScheduledGraphHandle | null = null;
   private activePreviewHandle: { stop: () => void } | null = null;
   private loopTimerId: number | null = null;
+
+  // 常設マスターメータリングノード群
+  private meterBus: GainNode | null = null;
+  private analyserL: AnalyserNode | null = null;
+  private analyserR: AnalyserNode | null = null;
+  private meterBufL = new Float32Array(new ArrayBuffer(METER_FFT_SIZE * 4));
+  private meterBufR = new Float32Array(new ArrayBuffer(METER_FFT_SIZE * 4));
+  private clippedLatched = false;
 
   private isPlayingState = false;
   private playStartContextTime = 0;
@@ -17,8 +34,31 @@ export class AudioEngine {
   getContext(): AudioContext {
     if (!this.ctx) {
       this.ctx = new AudioContext({ sampleRate: 48000 });
+      this.initMeterChain(this.ctx);
     }
     return this.ctx;
+  }
+
+  private initMeterChain(ctx: AudioContext): void {
+    const bus = ctx.createGain();
+    bus.gain.value = 1.0;
+
+    const splitter = ctx.createChannelSplitter(2);
+    const analyserL = ctx.createAnalyser();
+    const analyserR = ctx.createAnalyser();
+    analyserL.fftSize = METER_FFT_SIZE;
+    analyserR.fftSize = METER_FFT_SIZE;
+    analyserL.smoothingTimeConstant = 0;
+    analyserR.smoothingTimeConstant = 0;
+
+    bus.connect(ctx.destination);
+    bus.connect(splitter);
+    splitter.connect(analyserL, 0);
+    splitter.connect(analyserR, 1);
+
+    this.meterBus = bus;
+    this.analyserL = analyserL;
+    this.analyserR = analyserR;
   }
 
   get isPlaying(): boolean {
@@ -26,8 +66,36 @@ export class AudioEngine {
   }
 
   /**
-   * 現在の再生位置（拍）を返す（requestAnimationFrameから60fpsで参照可能）
+   * マスターバスのリアルタイムL/Rピーク値とクリッピング状態を返す（60fps Canvas描画用）
    */
+  getMasterMeterLevels(): MasterMeterLevels {
+    if (!this.analyserL || !this.analyserR) {
+      return { peakL: 0, peakR: 0, clipped: this.clippedLatched };
+    }
+
+    this.analyserL.getFloatTimeDomainData(this.meterBufL);
+    this.analyserR.getFloatTimeDomainData(this.meterBufR);
+
+    let peakL = 0;
+    let peakR = 0;
+    for (let i = 0; i < METER_FFT_SIZE; i++) {
+      const absL = Math.abs(this.meterBufL[i]);
+      const absR = Math.abs(this.meterBufR[i]);
+      if (absL > peakL) peakL = absL;
+      if (absR > peakR) peakR = absR;
+    }
+
+    if (peakL >= CLIP_THRESHOLD || peakR >= CLIP_THRESHOLD) {
+      this.clippedLatched = true;
+    }
+
+    return { peakL, peakR, clipped: this.clippedLatched };
+  }
+
+  resetClipIndicator(): void {
+    this.clippedLatched = false;
+  }
+
   getCurrentBeat(): number {
     if (!this.isPlayingState || !this.ctx) {
       return this.playStartBeat;
@@ -54,7 +122,7 @@ export class AudioEngine {
       startBeat < project.loopEndBeat;
 
     const endBeat = useLoop ? project.loopEndBeat : totalBeats;
-    const lookaheadSec = 0.04; // 40ms先読みでスケジュール揺らぎを防止
+    const lookaheadSec = 0.04;
     const baseTime = ctx.currentTime + lookaheadSec;
 
     this.currentBpm = project.bpm;
@@ -66,6 +134,7 @@ export class AudioEngine {
       startBeat,
       endBeat,
       baseTime,
+      destinationNode: this.meterBus ?? undefined,
     });
 
     const segmentDurationMs =
@@ -81,9 +150,6 @@ export class AudioEngine {
     }, Math.max(20, segmentDurationMs - 15));
   }
 
-  /**
-   * ボーカルチョップ用スライスの単発試聴（UIとAudioNodeの分離を維持）
-   */
   async previewVocalSlice(
     project: RemixProject,
     slice: VocalSlice,

@@ -1,3 +1,4 @@
+import { getClipSourceSpeed } from '../audio/TimeStretch';
 import { create } from 'zustand';
 import { temporal } from 'zundo';
 import type {
@@ -263,6 +264,7 @@ export const useProjectStore = create<ProjectStoreState>()(
           },
         })),
 
+      // splitClip 内の該当行を差し替え
       splitClip: (trackId, clipId, splitBeat) => {
         const state = get();
         const track = state.project.stemTracks.find((t) => t.id === trackId);
@@ -277,10 +279,8 @@ export const useProjectStore = create<ProjectStoreState>()(
         const leftDuration = splitBeat - clip.startBeat;
         const rightDuration = clipEnd - splitBeat;
         const secPerBeat = 60 / state.project.bpm;
-        const bpmRatio = clip.sourceBpm ? state.project.bpm / clip.sourceBpm : 1.0;
-        const pitchRatio = Math.pow(2, clip.pitchSemitones / 12);
-        const playbackRate = bpmRatio * pitchRatio;
-        const rightOffsetSec = clip.offsetSec + leftDuration * secPerBeat * playbackRate;
+        const sourceSpeed = getClipSourceSpeed(clip, state.project.bpm);
+        const rightOffsetSec = clip.offsetSec + leftDuration * secPerBeat * sourceSpeed;
 
         const leftClip: AudioClip = {
           ...clip,

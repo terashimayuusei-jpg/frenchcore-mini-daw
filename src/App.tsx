@@ -1,7 +1,13 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useProjectStore } from './store/useProjectStore';
 import { audioBufferCache } from './audio/AudioBufferCache';
 import { audioEngine } from './audio/AudioEngine';
+import {
+  bakeStretchedBuffer,
+  ensureProjectStretchedBuffers,
+  getClipStretchDescriptor,
+  type ClipStretchDescriptor,
+} from './audio/TimeStretch';
 import { clearVocalChopCaches } from './audio/VocalChopEngine';
 import { exportProjectToWav } from './audio/WavExporter';
 import {
@@ -18,6 +24,7 @@ import { TimelineCanvas, type SelectedClipRef } from './components/TimelineCanva
 import { SynthPresetPanel } from './components/SynthPresetPanel';
 import { VocalChopModal, VocalChopTrackBar } from './components/VocalChopModal';
 import { KickLane } from './components/KickLane';
+import { FileDropOverlay, type DropImportTarget } from './components/FileDropOverlay';
 import type { AudioClip } from './types/project';
 
 const MIN_PPB = 16;
@@ -41,13 +48,12 @@ export default function App() {
   );
   const [fileNames, setFileNames] = useState<Record<string, string>>({});
   const [cacheVersion, setCacheVersion] = useState(0);
+  const [stretchingKeys, setStretchingKeys] = useState<Set<string>>(() => new Set());
 
-  // TimelineCanvas / SynthPresetPanel / VocalChopTrackBar / KickLane 共通のズーム・スクロール状態
   const [pixelsPerBeat, setPixelsPerBeat] = useState(44);
   const [scrollLeft, setScrollLeft] = useState(0);
   const [selectedClip, setSelectedClip] = useState<SelectedClipRef | null>(null);
 
-  // Vocal Chop モーダル開閉＆初期表示4小節ページ
   const [isVocalChopOpen, setIsVocalChopOpen] = useState(false);
   const [vocalChopInitialPage, setVocalChopInitialPage] = useState<number | undefined>(
     undefined
@@ -56,6 +62,8 @@ export default function App() {
   const isHydratingRef = useRef(true);
   const resyncTimerRef = useRef<number | null>(null);
   const autosaveTimerRef = useRef<number | null>(null);
+  const latestProjectRef = useRef(project);
+  latestProjectRef.current = project;
 
   // 1. 起動時にIndexedDBから音声ファイルとRemixProjectを復元
   useEffect(() => {
@@ -97,7 +105,7 @@ export default function App() {
           );
         } else {
           setStatusMessage(
-            '1. キックWAV読込 → 2. Stem・ボーカルチョップ・内蔵FX配置 → 3. 再生・WAV書き出し'
+            'WAVをウィンドウへドラッグ＆ドロップ、または各トラックから読み込んで制作を開始できます。'
           );
         }
         setSaveStatus('saved');
@@ -140,7 +148,86 @@ export default function App() {
     };
   }, [project]);
 
-  // 3. 再生終了の検知（ループOFF時に最後まで到達した場合）
+  // 3. Phase 5: preserve-pitch クリップの自動事前ベイク（200msデバウンス）
+  const requiredStretchDescriptors = useMemo(() => {
+    const map = new Map<string, ClipStretchDescriptor>();
+    for (const track of project.stemTracks) {
+      for (const clip of track.clips) {
+        const desc = getClipStretchDescriptor(clip, project.bpm);
+        if (desc.needsStretch) {
+          map.set(desc.cacheKey, desc);
+        }
+      }
+    }
+    return Array.from(map.values());
+  }, [project.stemTracks, project.bpm]);
+
+  useEffect(() => {
+    const unbaked = requiredStretchDescriptors.filter(
+      (desc) =>
+        Boolean(audioBufferCache.getBuffer(desc.fileId)) &&
+        !audioBufferCache.getStretchedBuffer(desc.cacheKey)
+    );
+    if (unbaked.length === 0) return;
+
+    let cancelled = false;
+    const timerId = window.setTimeout(() => {
+      const runBakes = async () => {
+        for (const desc of unbaked) {
+          if (cancelled) return;
+          if (audioBufferCache.getStretchedBuffer(desc.cacheKey)) continue;
+
+          setStretchingKeys((prev) => {
+            const next = new Set(prev);
+            next.add(desc.cacheKey);
+            return next;
+          });
+
+          try {
+            const baked = await bakeStretchedBuffer(desc, audioBufferCache);
+            if (!cancelled && baked) {
+              setCacheVersion((v) => v + 1);
+              setStatusMessage(
+                `タイムストレッチ完了（${desc.rate.toFixed(2)}x / ${
+                  desc.pitchSemitones >= 0 ? `+${desc.pitchSemitones}` : desc.pitchSemitones
+                }st${desc.formantCompensation ? ' / フォルマント補正ON' : ''}）`
+              );
+              // 再生中ならストレッチ済みバッファへ自動差し替え
+              if (audioEngine.isPlaying) {
+                void audioEngine.play(
+                  latestProjectRef.current,
+                  audioEngine.getCurrentBeat()
+                );
+              }
+            }
+          } catch (err) {
+            console.error('タイムストレッチ失敗:', err);
+            if (!cancelled) {
+              setStatusMessage(
+                'タイムストレッチ処理に失敗しました（WASM/AudioWorkletの読込状態を確認してください）。'
+              );
+            }
+          } finally {
+            setStretchingKeys((prev) => {
+              if (!prev.has(desc.cacheKey)) return prev;
+              const next = new Set(prev);
+              next.delete(desc.cacheKey);
+              return next;
+            });
+          }
+        }
+      };
+
+      void runBakes();
+    }, 200);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timerId);
+    };
+  }, [requiredStretchDescriptors, cacheVersion]);
+
+  // 4. 再生終了の検知
   useEffect(() => {
     if (!isPlaying) return;
     const id = window.setInterval(() => {
@@ -151,7 +238,7 @@ export default function App() {
     return () => window.clearInterval(id);
   }, [isPlaying]);
 
-  // 4. 再生中にプロジェクト変更したら120ms後に現在位置から再スケジュール
+  // 5. 再生中にプロジェクト変更したら120ms後に現在位置から再スケジュール
   useEffect(() => {
     if (!audioEngine.isPlaying) return;
     if (resyncTimerRef.current !== null) {
@@ -219,7 +306,7 @@ export default function App() {
     [project]
   );
 
-  // グローバルショートカット（Spaceで再生/一時停止、Ctrl+Z / Ctrl+Y でUndo/Redo）
+  // グローバルショートカット（Space / Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y）
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
@@ -227,7 +314,8 @@ export default function App() {
         target &&
         (target.tagName === 'INPUT' ||
           target.tagName === 'TEXTAREA' ||
-          target.tagName === 'SELECT')
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
       ) {
         return;
       }
@@ -251,85 +339,111 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [handlePlayPause]);
 
-  // キックWAV読み込み＋IndexedDB永続化
+  // 共通のキックWAV読み込みロジック（ファイル入力 & ドラッグ＆ドロップ共用）
+  const importKickFile = useCallback(
+    async (file: File, isPunch = false) => {
+      try {
+        const ctx = audioEngine.getContext();
+        const entry = await audioBufferCache.decodeAndStore(ctx, file);
+        await saveAudioFileToDB(entry.fileId, entry.fileName, entry.rawArrayBuffer);
+        setFileNames((prev) => ({ ...prev, [entry.fileId]: entry.fileName }));
+        setKickFile(entry.fileId, isPunch);
+        setCacheVersion((v) => v + 1);
+        setStatusMessage(
+          `${isPunch ? 'パンチWAV' : 'キックWAV'}を読み込み・保存しました: ${entry.fileName}`
+        );
+      } catch (err) {
+        console.error(err);
+        setStatusMessage('キックWAVのデコードに失敗しました。');
+      }
+    },
+    [setKickFile]
+  );
+
+  // 共通のStem WAV読み込みロジック（ファイル入力 & ドラッグ＆ドロップ共用）
+  const importStemFile = useCallback(
+    async (trackId: string, file: File) => {
+      try {
+        const ctx = audioEngine.getContext();
+        const entry = await audioBufferCache.decodeAndStore(ctx, file);
+        await saveAudioFileToDB(entry.fileId, entry.fileName, entry.rawArrayBuffer);
+        setFileNames((prev) => ({ ...prev, [entry.fileId]: entry.fileName }));
+
+        const currProject = latestProjectRef.current;
+        const defaultSourceBpm = 140;
+        const estimatedBeats = Math.max(
+          4,
+          Math.round((entry.buffer.duration / (60 / defaultSourceBpm)) * 4) / 4
+        );
+        const startBeat = Math.floor(audioEngine.getCurrentBeat());
+        const maxRemaining = Math.max(4, currProject.totalBars * 4 - startBeat);
+
+        const newClip: AudioClip = {
+          id: crypto.randomUUID(),
+          fileId: entry.fileId,
+          name: entry.fileName,
+          sourceBpm: defaultSourceBpm,
+          stretchMode: 'repitch',
+          pitchSemitones: 0,
+          formantCompensation: trackId === 'stem-vocal',
+          startBeat,
+          offsetSec: 0,
+          durationBeats: Math.min(estimatedBeats, maxRemaining),
+          gain: 1.0,
+        };
+        addClip(trackId, newClip);
+        setSelectedClip({ trackId, clipId: newClip.id });
+
+        if (trackId === 'stem-vocal' && !currProject.vocalChopTrack.sourceFileId) {
+          updateVocalChopTrack({ sourceFileId: entry.fileId });
+        }
+
+        setCacheVersion((v) => v + 1);
+        setStatusMessage(
+          `ステムを追加・保存しました: ${entry.fileName}（選択クリップ行でBPM・音程維持モード切替可）`
+        );
+      } catch (err) {
+        console.error(err);
+        setStatusMessage('音声ファイルのデコードに失敗しました。');
+      }
+    },
+    [addClip, updateVocalChopTrack]
+  );
+
   const handleUploadKick = async (
     e: React.ChangeEvent<HTMLInputElement>,
     isPunch = false
   ) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    try {
-      const ctx = audioEngine.getContext();
-      const entry = await audioBufferCache.decodeAndStore(ctx, file);
-      await saveAudioFileToDB(entry.fileId, entry.fileName, entry.rawArrayBuffer);
-      setFileNames((prev) => ({ ...prev, [entry.fileId]: entry.fileName }));
-      setKickFile(entry.fileId, isPunch);
-      setCacheVersion((v) => v + 1);
-      setStatusMessage(
-        `${isPunch ? 'パンチWAV' : 'キックWAV'}を読み込み・保存しました: ${entry.fileName}`
-      );
-    } catch (err) {
-      console.error(err);
-      setStatusMessage('キックWAVのデコードに失敗しました。');
-    } finally {
-      e.target.value = '';
-    }
+    await importKickFile(file, isPunch);
+    e.target.value = '';
   };
 
-  // Stem WAV読み込み＋IndexedDB永続化
   const handleUploadStem = async (
     trackId: string,
     e: React.ChangeEvent<HTMLInputElement>
   ) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    try {
-      const ctx = audioEngine.getContext();
-      const entry = await audioBufferCache.decodeAndStore(ctx, file);
-      await saveAudioFileToDB(entry.fileId, entry.fileName, entry.rawArrayBuffer);
-      setFileNames((prev) => ({ ...prev, [entry.fileId]: entry.fileName }));
-
-      const defaultSourceBpm = 140;
-      const estimatedBeats = Math.max(
-        4,
-        Math.round((entry.buffer.duration / (60 / defaultSourceBpm)) * 4) / 4
-      );
-      const startBeat = Math.floor(audioEngine.getCurrentBeat());
-      const maxRemaining = Math.max(4, project.totalBars * 4 - startBeat);
-
-      const newClip: AudioClip = {
-        id: crypto.randomUUID(),
-        fileId: entry.fileId,
-        name: entry.fileName,
-        sourceBpm: defaultSourceBpm,
-        stretchMode: 'repitch',
-        pitchSemitones: 0,
-        startBeat,
-        offsetSec: 0,
-        durationBeats: Math.min(estimatedBeats, maxRemaining),
-        gain: 1.0,
-      };
-      addClip(trackId, newClip);
-      setSelectedClip({ trackId, clipId: newClip.id });
-
-      // Vocalトラックへ読み込んだ際、ボーカルチョップソースが未設定なら自動選択
-      if (trackId === 'stem-vocal' && !project.vocalChopTrack.sourceFileId) {
-        updateVocalChopTrack({ sourceFileId: entry.fileId });
-      }
-
-      setCacheVersion((v) => v + 1);
-      setStatusMessage(
-        `ステムを追加・保存しました: ${entry.fileName}（クリップ選択時の上部欄で原曲BPM調整可）`
-      );
-    } catch (err) {
-      console.error(err);
-      setStatusMessage('音声ファイルのデコードに失敗しました。');
-    } finally {
-      e.target.value = '';
-    }
+    await importStemFile(trackId, file);
+    e.target.value = '';
   };
 
-  // Vocal Chopモーダル内からの直接WAV読み込み＋IndexedDB永続化
+  // 全画面ドロップオーバーレイからの読込ハンドラ
+  const handleDropImportAudioFile = useCallback(
+    (file: File, target: DropImportTarget) => {
+      if (target.kind === 'kick') {
+        void importKickFile(file, false);
+      } else if (target.kind === 'punch') {
+        void importKickFile(file, true);
+      } else {
+        void importStemFile(target.trackId, file);
+      }
+    },
+    [importKickFile, importStemFile]
+  );
+
   const handleUploadVocalChopSource = async (
     e: React.ChangeEvent<HTMLInputElement>
   ) => {
@@ -351,11 +465,15 @@ export default function App() {
     }
   };
 
-  // WAV書き出し
+  // WAV書き出し（未ベイクのタイムストレッチがあれば先に完了させてからレンダリング）
   const handleExportWav = async (loopOnly: boolean) => {
     setIsExporting(true);
-    setStatusMessage('48kHz / 24-bit WAVをレンダリング中...');
     try {
+      setStatusMessage('タイムストレッチ済みバッファを確認中...');
+      await ensureProjectStretchedBuffers(project, audioBufferCache);
+      setCacheVersion((v) => v + 1);
+
+      setStatusMessage('48kHz / 24-bit WAVをレンダリング中...');
       const range = loopOnly
         ? { startBeat: project.loopStartBeat, endBeat: project.loopEndBeat }
         : undefined;
@@ -369,13 +487,11 @@ export default function App() {
     }
   };
 
-  // プロジェクトJSONエクスポート
   const handleExportJson = () => {
     downloadProjectJson(project);
     setStatusMessage(`プロジェクトJSONをエクスポートしました: ${project.name}.json`);
   };
 
-  // プロジェクトJSONインポート
   const handleImportJson = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -419,7 +535,6 @@ export default function App() {
     }
   };
 
-  // 新規プロジェクト初期化
   const handleNewProject = async () => {
     if (!window.confirm('現在のプロジェクトとブラウザ保存済み音声を初期化しますか？')) {
       return;
@@ -445,6 +560,7 @@ export default function App() {
         <TransportBar
           isPlaying={isPlaying}
           isExporting={isExporting}
+          isStretching={stretchingKeys.size > 0}
           statusMessage={statusMessage}
           saveStatus={saveStatus}
           onPlayPause={() => void handlePlayPause()}
@@ -459,6 +575,7 @@ export default function App() {
           pixelsPerBeat={pixelsPerBeat}
           scrollLeft={scrollLeft}
           cacheVersion={cacheVersion}
+          stretchingKeys={stretchingKeys}
           selectedClip={selectedClip}
           onSelectClip={setSelectedClip}
           onScrollLeftChange={handleScrollLeftChange}
@@ -508,6 +625,12 @@ export default function App() {
         isPlaying={isPlaying}
         onPlayPause={() => void handlePlayPause()}
         onUploadVocalSource={(e) => void handleUploadVocalChopSource(e)}
+        onStatusMessage={setStatusMessage}
+      />
+
+      <FileDropOverlay
+        stemTracks={project.stemTracks}
+        onImportAudioFile={handleDropImportAudioFile}
         onStatusMessage={setStatusMessage}
       />
     </div>

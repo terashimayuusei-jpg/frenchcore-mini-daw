@@ -13,11 +13,13 @@ export interface WaveformPeaks {
 }
 
 const PEAK_BUCKET_SIZES = [128, 512, 2048, 8192] as const;
+const MAX_STRETCHED_CACHE_ENTRIES = 48;
 
 export class AudioBufferCache {
   private entries = new Map<string, CachedAudioEntry>();
   private stretchedCache = new Map<string, AudioBuffer>();
   private peakCache = new Map<string, Map<number, WaveformPeaks>>();
+  private stretchedPeakCache = new Map<string, Map<number, WaveformPeaks>>();
 
   async decodeAndStore(
     ctx: BaseAudioContext,
@@ -38,7 +40,6 @@ export class AudioBufferCache {
     fileId: string,
     fileName: string
   ): Promise<CachedAudioEntry> {
-    // decodeAudioDataはArrayBufferをdetachするためコピーを渡す
     const buffer = await ctx.decodeAudioData(rawArrayBuffer.slice(0));
     const entry: CachedAudioEntry = {
       fileId,
@@ -65,13 +66,37 @@ export class AudioBufferCache {
   }
 
   /**
-   * 指定された1ピクセルあたりサンプル数に最適なキャッシュ済みピークデータを返す
+   * 元音声バッファ用：指定ピクセル密度に最適なキャッシュ済みピークデータを返す
    */
   getWaveformPeaks(fileId: string, targetSamplesPerPixel: number): WaveformPeaks | null {
     const buffer = this.getBuffer(fileId);
     if (!buffer) return null;
+    return this.getOrComputePeaks(this.peakCache, fileId, buffer, targetSamplesPerPixel);
+  }
 
-    // 1ピクセルあたり1〜4バケット程度になる最大バケットサイズを選択
+  /**
+   * ストレッチ済みバッファ用：指定ピクセル密度に最適なキャッシュ済みピークデータを返す
+   */
+  getStretchedWaveformPeaks(
+    cacheKey: string,
+    targetSamplesPerPixel: number
+  ): WaveformPeaks | null {
+    const buffer = this.getStretchedBuffer(cacheKey);
+    if (!buffer) return null;
+    return this.getOrComputePeaks(
+      this.stretchedPeakCache,
+      cacheKey,
+      buffer,
+      targetSamplesPerPixel
+    );
+  }
+
+  private getOrComputePeaks(
+    store: Map<string, Map<number, WaveformPeaks>>,
+    key: string,
+    buffer: AudioBuffer,
+    targetSamplesPerPixel: number
+  ): WaveformPeaks {
     let chosenBucket: number = PEAK_BUCKET_SIZES[0];
     for (const size of PEAK_BUCKET_SIZES) {
       if (size <= Math.max(128, targetSamplesPerPixel * 0.5)) {
@@ -79,17 +104,17 @@ export class AudioBufferCache {
       }
     }
 
-    let filePeaks = this.peakCache.get(fileId);
-    if (!filePeaks) {
-      filePeaks = new Map();
-      this.peakCache.set(fileId, filePeaks);
+    let bucketMap = store.get(key);
+    if (!bucketMap) {
+      bucketMap = new Map();
+      store.set(key, bucketMap);
     }
 
-    const existing = filePeaks.get(chosenBucket);
+    const existing = bucketMap.get(chosenBucket);
     if (existing) return existing;
 
     const computed = this.computePeaks(buffer, chosenBucket);
-    filePeaks.set(chosenBucket, computed);
+    bucketMap.set(chosenBucket, computed);
     return computed;
   }
 
@@ -112,7 +137,6 @@ export class AudioBufferCache {
       let hi = -1.0;
 
       for (let s = start; s < end; s++) {
-        // ステレオ以上は平均値でモノラル波形エンベロープ化
         let sample = 0;
         for (let ch = 0; ch < channelCount; ch++) {
           sample += channels[ch][s];
@@ -129,19 +153,36 @@ export class AudioBufferCache {
     return { min, max, samplesPerPeak, length: peakCount };
   }
 
-  // Phase 5用：ストレッチ済みAudioBufferのキャッシュ取得/登録
+  // Phase 5：ストレッチ済みAudioBufferのキャッシュ取得/登録（LRU風に上限管理）
   getStretchedBuffer(cacheKey: string): AudioBuffer | null {
-    return this.stretchedCache.get(cacheKey) ?? null;
+    const found = this.stretchedCache.get(cacheKey);
+    if (!found) return null;
+    // 参照されたキーを最新へ移動
+    this.stretchedCache.delete(cacheKey);
+    this.stretchedCache.set(cacheKey, found);
+    return found;
   }
 
   setStretchedBuffer(cacheKey: string, buffer: AudioBuffer): void {
+    if (this.stretchedCache.has(cacheKey)) {
+      this.stretchedCache.delete(cacheKey);
+    }
     this.stretchedCache.set(cacheKey, buffer);
+    this.stretchedPeakCache.delete(cacheKey);
+
+    while (this.stretchedCache.size > MAX_STRETCHED_CACHE_ENTRIES) {
+      const oldestKey = this.stretchedCache.keys().next().value;
+      if (!oldestKey) break;
+      this.stretchedCache.delete(oldestKey);
+      this.stretchedPeakCache.delete(oldestKey);
+    }
   }
 
   clear(): void {
     this.entries.clear();
     this.stretchedCache.clear();
     this.peakCache.clear();
+    this.stretchedPeakCache.clear();
   }
 }
 
