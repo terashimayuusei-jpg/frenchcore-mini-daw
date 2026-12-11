@@ -3,11 +3,23 @@ import { temporal } from 'zundo';
 import type {
   AudioClip,
   AutomationPoint,
+  BuiltinEvent,
   KickStep,
   MasterSettings,
   RemixProject,
   StemTrack,
+  VocalChopStep,
+  VocalChopTrack,
+  VocalSlice,
 } from '../types/project';
+
+const sliceIndexFromId = (id: string): number => {
+  const num = Number.parseInt(id.replace(/^S/i, ''), 10);
+  return Number.isFinite(num) ? num : 99;
+};
+
+const quantizeSixteenthBeat = (beat: number): number =>
+  Math.round(beat * 4) / 4;
 
 export const createInitialProject = (): RemixProject => ({
   version: 1,
@@ -110,6 +122,27 @@ interface ProjectStoreState {
     targetStartBeat: number,
     patternBeats: number,
     relativeSteps: KickStep[]
+  ) => void;
+  // Builtin Synth / FX トラック操作 (Phase 3)
+  updateBuiltinTrack: (patch: Partial<RemixProject['builtinTrack']>) => void;
+  addBuiltinEvent: (event: BuiltinEvent) => void;
+  updateBuiltinEvent: (eventId: string, patch: Partial<BuiltinEvent>) => void;
+  removeBuiltinEvent: (eventId: string) => void;
+  duplicateBuiltinEvent: (eventId: string) => string | null;
+  // Vocal Chop トラック操作 (Phase 4)
+  updateVocalChopTrack: (patch: Partial<VocalChopTrack>) => void;
+  upsertVocalSlice: (slice: VocalSlice) => void;
+  updateVocalSlice: (sliceId: string, patch: Partial<VocalSlice>) => void;
+  removeVocalSlice: (sliceId: string) => void;
+  setVocalSlices: (slices: VocalSlice[]) => void;
+  upsertVocalChopStep: (step: VocalChopStep) => void;
+  updateVocalChopStep: (beat: number, patch: Partial<VocalChopStep>) => void;
+  removeVocalChopStep: (beat: number) => void;
+  clearVocalChopStepsInRange: (startBeat: number, endBeat: number) => void;
+  pasteVocalChopPattern: (
+    targetStartBeat: number,
+    patternBeats: number,
+    relativeSteps: VocalChopStep[]
   ) => void;
 }
 
@@ -385,7 +418,6 @@ export const useProjectStore = create<ProjectStoreState>()(
           const maxBeats = state.project.totalBars * 4;
           const targetEndBeat = Math.min(maxBeats, targetStartBeat + patternBeats);
 
-          // 貼り付け範囲外の既存ステップを保持し、範囲内を差し替え
           const preserved = state.project.kickTrack.steps.filter(
             (s) => s.beat < targetStartBeat - 0.001 || s.beat >= targetEndBeat - 0.001
           );
@@ -401,6 +433,341 @@ export const useProjectStore = create<ProjectStoreState>()(
               ...state.project,
               kickTrack: {
                 ...state.project.kickTrack,
+                steps: [...preserved, ...pasted].sort((a, b) => a.beat - b.beat),
+              },
+            },
+          };
+        }),
+
+      updateBuiltinTrack: (patch) =>
+        set((state) => ({
+          project: {
+            ...state.project,
+            builtinTrack: {
+              ...state.project.builtinTrack,
+              ...patch,
+            },
+          },
+        })),
+
+      addBuiltinEvent: (event) =>
+        set((state) => ({
+          project: {
+            ...state.project,
+            builtinTrack: {
+              ...state.project.builtinTrack,
+              events: [...state.project.builtinTrack.events, event].sort(
+                (a, b) => a.startBeat - b.startBeat
+              ),
+            },
+          },
+        })),
+
+      updateBuiltinEvent: (eventId, patch) =>
+        set((state) => {
+          const maxBeats = state.project.totalBars * 4;
+          return {
+            project: {
+              ...state.project,
+              builtinTrack: {
+                ...state.project.builtinTrack,
+                events: state.project.builtinTrack.events.map((ev) => {
+                  if (ev.id !== eventId) return ev;
+                  const nextStart = Math.max(
+                    0,
+                    Math.min(maxBeats - 0.25, patch.startBeat ?? ev.startBeat)
+                  );
+                  const nextDur = Math.max(
+                    0.25,
+                    Math.min(maxBeats - nextStart, patch.durationBeats ?? ev.durationBeats)
+                  );
+                  return {
+                    ...ev,
+                    ...patch,
+                    startBeat: nextStart,
+                    durationBeats: nextDur,
+                    volume: Math.max(0, Math.min(1.5, patch.volume ?? ev.volume)),
+                    params: patch.params ? { ...ev.params, ...patch.params } : ev.params,
+                  };
+                }),
+              },
+            },
+          };
+        }),
+
+      removeBuiltinEvent: (eventId) =>
+        set((state) => ({
+          project: {
+            ...state.project,
+            builtinTrack: {
+              ...state.project.builtinTrack,
+              events: state.project.builtinTrack.events.filter((ev) => ev.id !== eventId),
+            },
+          },
+        })),
+
+      duplicateBuiltinEvent: (eventId) => {
+        const state = get();
+        const ev = state.project.builtinTrack.events.find((e) => e.id === eventId);
+        if (!ev) return null;
+
+        const maxBeats = state.project.totalBars * 4;
+        const nextStart = Math.min(maxBeats - 0.25, ev.startBeat + ev.durationBeats);
+        const copy: BuiltinEvent = {
+          ...ev,
+          id: crypto.randomUUID(),
+          startBeat: nextStart,
+          durationBeats: Math.min(ev.durationBeats, maxBeats - nextStart),
+          params: { ...ev.params },
+        };
+
+        set((curr) => ({
+          project: {
+            ...curr.project,
+            builtinTrack: {
+              ...curr.project.builtinTrack,
+              events: [...curr.project.builtinTrack.events, copy].sort(
+                (a, b) => a.startBeat - b.startBeat
+              ),
+            },
+          },
+        }));
+
+        return copy.id;
+      },
+
+      // --- Phase 4: Vocal Chop Track ---
+      updateVocalChopTrack: (patch) =>
+        set((state) => ({
+          project: {
+            ...state.project,
+            vocalChopTrack: {
+              ...state.project.vocalChopTrack,
+              ...patch,
+              volume: Math.max(
+                0,
+                Math.min(1.5, patch.volume ?? state.project.vocalChopTrack.volume)
+              ),
+              duckingAmount: Math.max(
+                0,
+                Math.min(
+                  1,
+                  patch.duckingAmount ?? state.project.vocalChopTrack.duckingAmount
+                )
+              ),
+              reverbMix: Math.max(
+                0,
+                Math.min(1, patch.reverbMix ?? state.project.vocalChopTrack.reverbMix)
+              ),
+              highpassHz: Math.max(
+                250,
+                Math.min(
+                  4000,
+                  patch.highpassHz ?? state.project.vocalChopTrack.highpassHz
+                )
+              ),
+            },
+          },
+        })),
+
+      upsertVocalSlice: (slice) =>
+        set((state) => {
+          const normalized: VocalSlice = {
+            ...slice,
+            startSec: Math.max(0, slice.startSec),
+            endSec: Math.max(slice.startSec + 0.02, slice.endSec),
+            semitoneOffset: Math.max(-12, Math.min(12, Math.round(slice.semitoneOffset))),
+            gain: Math.max(0, Math.min(2.0, slice.gain)),
+          };
+          const exists = state.project.vocalChopTrack.slices.some(
+            (s) => s.id === normalized.id
+          );
+          const nextSlices = exists
+            ? state.project.vocalChopTrack.slices.map((s) =>
+                s.id === normalized.id ? normalized : s
+              )
+            : [...state.project.vocalChopTrack.slices, normalized];
+
+          return {
+            project: {
+              ...state.project,
+              vocalChopTrack: {
+                ...state.project.vocalChopTrack,
+                slices: nextSlices
+                  .sort((a, b) => sliceIndexFromId(a.id) - sliceIndexFromId(b.id))
+                  .slice(0, 16),
+              },
+            },
+          };
+        }),
+
+      updateVocalSlice: (sliceId, patch) =>
+        set((state) => ({
+          project: {
+            ...state.project,
+            vocalChopTrack: {
+              ...state.project.vocalChopTrack,
+              slices: state.project.vocalChopTrack.slices.map((s) => {
+                if (s.id !== sliceId) return s;
+                const nextStart = Math.max(0, patch.startSec ?? s.startSec);
+                const nextEnd = Math.max(nextStart + 0.02, patch.endSec ?? s.endSec);
+                return {
+                  ...s,
+                  ...patch,
+                  startSec: nextStart,
+                  endSec: nextEnd,
+                  semitoneOffset: Math.max(
+                    -12,
+                    Math.min(12, Math.round(patch.semitoneOffset ?? s.semitoneOffset))
+                  ),
+                  gain: Math.max(0, Math.min(2.0, patch.gain ?? s.gain)),
+                };
+              }),
+            },
+          },
+        })),
+
+      removeVocalSlice: (sliceId) =>
+        set((state) => ({
+          project: {
+            ...state.project,
+            vocalChopTrack: {
+              ...state.project.vocalChopTrack,
+              slices: state.project.vocalChopTrack.slices.filter(
+                (s) => s.id !== sliceId
+              ),
+              steps: state.project.vocalChopTrack.steps.filter(
+                (st) => st.sliceId !== sliceId
+              ),
+            },
+          },
+        })),
+
+      setVocalSlices: (slices) =>
+        set((state) => {
+          const validIds = new Set(slices.map((s) => s.id));
+          return {
+            project: {
+              ...state.project,
+              vocalChopTrack: {
+                ...state.project.vocalChopTrack,
+                slices: [...slices]
+                  .sort((a, b) => sliceIndexFromId(a.id) - sliceIndexFromId(b.id))
+                  .slice(0, 16),
+                steps: state.project.vocalChopTrack.steps.filter((st) =>
+                  validIds.has(st.sliceId)
+                ),
+              },
+            },
+          };
+        }),
+
+      upsertVocalChopStep: (step) =>
+        set((state) => {
+          const maxBeats = state.project.totalBars * 4;
+          const qBeat = quantizeSixteenthBeat(step.beat);
+          if (qBeat < 0 || qBeat >= maxBeats) return state;
+
+          const normalized: VocalChopStep = {
+            beat: qBeat,
+            sliceId: step.sliceId,
+            semitoneOffset: Math.max(-12, Math.min(12, Math.round(step.semitoneOffset))),
+            velocity: Math.max(0.05, Math.min(1.0, step.velocity)),
+          };
+
+          const filtered = state.project.vocalChopTrack.steps.filter(
+            (s) => Math.abs(s.beat - qBeat) >= 0.001
+          );
+
+          return {
+            project: {
+              ...state.project,
+              vocalChopTrack: {
+                ...state.project.vocalChopTrack,
+                steps: [...filtered, normalized].sort((a, b) => a.beat - b.beat),
+              },
+            },
+          };
+        }),
+
+      updateVocalChopStep: (beat, patch) =>
+        set((state) => {
+          const qBeat = quantizeSixteenthBeat(beat);
+          return {
+            project: {
+              ...state.project,
+              vocalChopTrack: {
+                ...state.project.vocalChopTrack,
+                steps: state.project.vocalChopTrack.steps.map((s) => {
+                  if (Math.abs(s.beat - qBeat) >= 0.001) return s;
+                  return {
+                    ...s,
+                    ...patch,
+                    beat: qBeat,
+                    semitoneOffset: Math.max(
+                      -12,
+                      Math.min(12, Math.round(patch.semitoneOffset ?? s.semitoneOffset))
+                    ),
+                    velocity: Math.max(
+                      0.05,
+                      Math.min(1.0, patch.velocity ?? s.velocity)
+                    ),
+                  };
+                }),
+              },
+            },
+          };
+        }),
+
+      removeVocalChopStep: (beat) =>
+        set((state) => {
+          const qBeat = quantizeSixteenthBeat(beat);
+          return {
+            project: {
+              ...state.project,
+              vocalChopTrack: {
+                ...state.project.vocalChopTrack,
+                steps: state.project.vocalChopTrack.steps.filter(
+                  (s) => Math.abs(s.beat - qBeat) >= 0.001
+                ),
+              },
+            },
+          };
+        }),
+
+      clearVocalChopStepsInRange: (startBeat, endBeat) =>
+        set((state) => ({
+          project: {
+            ...state.project,
+            vocalChopTrack: {
+              ...state.project.vocalChopTrack,
+              steps: state.project.vocalChopTrack.steps.filter(
+                (s) => s.beat < startBeat - 0.001 || s.beat >= endBeat - 0.001
+              ),
+            },
+          },
+        })),
+
+      pasteVocalChopPattern: (targetStartBeat, patternBeats, relativeSteps) =>
+        set((state) => {
+          const maxBeats = state.project.totalBars * 4;
+          const targetEndBeat = Math.min(maxBeats, targetStartBeat + patternBeats);
+
+          const preserved = state.project.vocalChopTrack.steps.filter(
+            (s) => s.beat < targetStartBeat - 0.001 || s.beat >= targetEndBeat - 0.001
+          );
+          const pasted: VocalChopStep[] = relativeSteps
+            .map((s) => ({
+              ...s,
+              beat: quantizeSixteenthBeat(targetStartBeat + s.beat),
+            }))
+            .filter((s) => s.beat >= 0 && s.beat < maxBeats);
+
+          return {
+            project: {
+              ...state.project,
+              vocalChopTrack: {
+                ...state.project.vocalChopTrack,
                 steps: [...preserved, ...pasted].sort((a, b) => a.beat - b.beat),
               },
             },

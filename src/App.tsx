@@ -14,6 +14,7 @@ import {
 } from './storage/ProjectPersistence';
 import { TransportBar } from './components/TransportBar';
 import { TimelineCanvas, type SelectedClipRef } from './components/TimelineCanvas';
+import { SynthPresetPanel } from './components/SynthPresetPanel';
 import { KickLane } from './components/KickLane';
 import type { AudioClip } from './types/project';
 
@@ -38,7 +39,7 @@ export default function App() {
   const [fileNames, setFileNames] = useState<Record<string, string>>({});
   const [cacheVersion, setCacheVersion] = useState(0);
 
-  // TimelineCanvas & KickLane 共通のズーム・スクロール状態
+  // TimelineCanvas / SynthPresetPanel / KickLane 共通のズーム・スクロール状態
   const [pixelsPerBeat, setPixelsPerBeat] = useState(44);
   const [scrollLeft, setScrollLeft] = useState(0);
   const [selectedClip, setSelectedClip] = useState<SelectedClipRef | null>(null);
@@ -87,7 +88,7 @@ export default function App() {
           );
         } else {
           setStatusMessage(
-            '1. キックWAV読込 → 2. StemへWAV追加 → 3. Canvas上で編集＆オートメーション描画'
+            '1. キックWAV読込 → 2. 内蔵プリセットやStem配置 → 3. 再生・WAV書き出し'
           );
         }
         setSaveStatus('saved');
@@ -141,7 +142,7 @@ export default function App() {
     return () => window.clearInterval(id);
   }, [isPlaying]);
 
-  // 4. Phase 1互換：再生中にプロジェクト変更したら120ms後に現在位置から再スケジュール
+  // 4. 再生中にプロジェクト変更したら120ms後に現在位置から再スケジュール
   useEffect(() => {
     if (!audioEngine.isPlaying) return;
     if (resyncTimerRef.current !== null) {
@@ -313,7 +314,7 @@ export default function App() {
     }
   };
 
-  // WAV書き出し（Phase 1互換）
+  // WAV書き出し
   const handleExportWav = async (loopOnly: boolean) => {
     setIsExporting(true);
     setStatusMessage('48kHz / 24-bit WAVをレンダリング中...');
@@ -351,7 +352,6 @@ export default function App() {
       loadProject(imported);
       useProjectStore.temporal.getState().clear();
 
-      // 参照中のfileIdがIndexedDBキャッシュ内に揃っているか確認
       const referencedIds = new Set<string>();
       if (imported.kickTrack.kickFileId) referencedIds.add(imported.kickTrack.kickFileId);
       if (imported.kickTrack.punchFileId) referencedIds.add(imported.kickTrack.punchFileId);
@@ -423,6 +423,14 @@ export default function App() {
           onZoomChange={handleZoomChange}
           onSeek={handleSeek}
           onUploadStem={(trackId, e) => void handleUploadStem(trackId, e)}
+          onStatusMessage={setStatusMessage}
+        />
+
+        <SynthPresetPanel
+          pixelsPerBeat={pixelsPerBeat}
+          scrollLeft={scrollLeft}
+          onScrollLeftChange={handleScrollLeftChange}
+          onZoomChange={handleZoomChange}
           onStatusMessage={setStatusMessage}
         />
 

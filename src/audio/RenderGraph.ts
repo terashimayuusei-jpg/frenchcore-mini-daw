@@ -1,5 +1,6 @@
 import type { AutomationPoint, RemixProject, StemTrack } from '../types/project';
 import type { AudioBufferCache } from './AudioBufferCache';
+import { scheduleBuiltinEvents } from './SynthPresets';
 
 export interface ScheduleOptions {
   /** 再生・書き出し開始位置（拍） */
@@ -148,7 +149,6 @@ function scheduleFilterAutomation(
   const { startBeat, endBeat, baseTime } = options;
   const defaultFreq = track.filterType === 'highpass' ? MIN_FILTER_HZ : MAX_FILTER_HZ;
 
-  // 同一拍付近のポイント重複を防ぎつつ昇順ソート
   const rawSorted = [...track.filterAutomation].sort((a, b) => a.beat - b.beat);
   const points: AutomationPoint[] = [];
   for (const pt of rawSorted) {
@@ -165,7 +165,6 @@ function scheduleFilterAutomation(
     return;
   }
 
-  // startBeat時点の初期周波数を対数補間で設定
   const startFreq = sampleAutomationFrequency(points, startBeat, defaultFreq);
   filter.frequency.setValueAtTime(startFreq, baseTime);
 
@@ -187,7 +186,6 @@ function scheduleFilterAutomation(
     }
   }
 
-  // 最後のスケジュール位置からendBeatまでの間に後続ポイントがある場合は終端まで補間ランプ
   const hasPointAfterEnd = points.some((p) => p.beat > endBeat);
   if (hasPointAfterEnd && endBeat > lastBeatScheduled + 1e-5) {
     const endTime = baseTime + (endBeat - startBeat) * secPerBeat;
@@ -386,6 +384,38 @@ export function scheduleProjectGraph(
         }
       }
     }
+  }
+
+  // --- 4. Builtin Synth / FX トラックのスケジュール（拍同期ダッキング＋WAV書き出し対応） ---
+  const builtinTrack = project.builtinTrack;
+  if (
+    isTrackAudible(builtinTrack.muted, false) &&
+    builtinTrack.events.length > 0
+  ) {
+    const builtinVolumeNode = ctx.createGain();
+    builtinVolumeNode.gain.value = builtinTrack.volume;
+
+    const builtinDuckingNode = ctx.createGain();
+    scheduleDuckingEnvelope(
+      builtinDuckingNode.gain,
+      activeKickBeats,
+      builtinTrack.duckingAmount,
+      0.58,
+      secPerBeat,
+      options
+    );
+
+    builtinDuckingNode.connect(builtinVolumeNode);
+    builtinVolumeNode.connect(masterInput);
+
+    scheduleBuiltinEvents(
+      ctx,
+      builtinTrack.events,
+      builtinDuckingNode,
+      project.bpm,
+      options,
+      sources
+    );
   }
 
   return {
