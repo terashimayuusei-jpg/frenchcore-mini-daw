@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import { temporal } from 'zundo';
+import { createDefaultLeadTrack, resolveLeadTrack } from '../audio/LeadSynthEngine';
 import { getClipSourceSpeed } from '../audio/TimeStretch';
 import type {
   AudioClip,
@@ -9,6 +10,9 @@ import type {
   KickSlot,
   KickStep,
   KickTrack,
+  LeadNote,
+  LeadSynthParams,
+  LeadTrack,
   MasterSettings,
   OneShotEvent,
   OneShotSample,
@@ -19,6 +23,8 @@ import type {
   VocalChopTrack,
   VocalSlice,
 } from '../types/project';
+
+export { resolveLeadTrack };
 
 export const DEFAULT_KICK_SLOTS: readonly KickSlot[] = [
   { id: 'A', label: 'Kick A', color: '#f59e0b', fileId: null, gain: 1.0 },
@@ -170,6 +176,7 @@ export const createInitialProject = (): RemixProject => ({
     steps: [],
   },
   oneShotTrack: createInitialOneShotTrack(),
+  leadTrack: createDefaultLeadTrack(),
   master: {
     volume: 1.0,
     clipperDrive: 1.4,
@@ -250,6 +257,14 @@ interface ProjectStoreState {
   updateOneShotEvent: (eventId: string, patch: Partial<OneShotEvent>) => void;
   removeOneShotEvent: (eventId: string) => void;
   duplicateOneShotEvent: (eventId: string, offsetBeats?: number) => string | null;
+  // Lead Synth トラック操作
+  updateLeadTrack: (patch: Partial<Omit<LeadTrack, 'params' | 'notes'>>) => void;
+  updateLeadParams: (patch: Partial<LeadSynthParams>) => void;
+  applyLeadPreset: (params: LeadSynthParams) => void;
+  addLeadNote: (note: LeadNote) => void;
+  updateLeadNote: (noteId: string, patch: Partial<LeadNote>) => void;
+  removeLeadNote: (noteId: string) => void;
+  clearLeadNotes: () => void;
 }
 
 export const useProjectStore = create<ProjectStoreState>()(
@@ -305,6 +320,7 @@ export const useProjectStore = create<ProjectStoreState>()(
               slots: resolveKickSlots(project.kickTrack),
             },
             oneShotTrack: resolveOneShotTrack(project.oneShotTrack),
+            leadTrack: resolveLeadTrack(project.leadTrack),
           },
         }),
 
@@ -1251,6 +1267,152 @@ export const useProjectStore = create<ProjectStoreState>()(
 
         return copy.id;
       },
+
+      // --- Lead Synth トラック操作 ---
+      updateLeadTrack: (patch) =>
+        set((state) => {
+          const curr = resolveLeadTrack(state.project.leadTrack);
+          return {
+            project: {
+              ...state.project,
+              leadTrack: {
+                ...curr,
+                ...patch,
+                volume: Math.max(0, Math.min(1.5, patch.volume ?? curr.volume)),
+                duckingAmount: Math.max(
+                  0,
+                  Math.min(1, patch.duckingAmount ?? curr.duckingAmount)
+                ),
+              },
+            },
+          };
+        }),
+
+      updateLeadParams: (patch) =>
+        set((state) => {
+          const curr = resolveLeadTrack(state.project.leadTrack);
+          return {
+            project: {
+              ...state.project,
+              leadTrack: {
+                ...curr,
+                params: { ...curr.params, ...patch },
+              },
+            },
+          };
+        }),
+
+      applyLeadPreset: (params) =>
+        set((state) => {
+          const curr = resolveLeadTrack(state.project.leadTrack);
+          return {
+            project: {
+              ...state.project,
+              leadTrack: {
+                ...curr,
+                params: { ...params },
+              },
+            },
+          };
+        }),
+
+      addLeadNote: (note) =>
+        set((state) => {
+          const curr = resolveLeadTrack(state.project.leadTrack);
+          const maxBeats = state.project.totalBars * 4;
+          const clampedStart = Math.max(
+            0,
+            Math.min(maxBeats - 0.125, roundBeat3(note.startBeat))
+          );
+          const clampedDur = Math.max(
+            0.0625,
+            Math.min(maxBeats - clampedStart, roundBeat3(note.durationBeats))
+          );
+          const normalized: LeadNote = {
+            ...note,
+            midi: Math.max(36, Math.min(96, Math.round(note.midi))),
+            startBeat: clampedStart,
+            durationBeats: clampedDur,
+            velocity: Math.max(0.08, Math.min(1.0, note.velocity)),
+          };
+          return {
+            project: {
+              ...state.project,
+              leadTrack: {
+                ...curr,
+                notes: [...curr.notes, normalized].sort(
+                  (a, b) => a.startBeat - b.startBeat || a.midi - b.midi
+                ),
+              },
+            },
+          };
+        }),
+
+      updateLeadNote: (noteId, patch) =>
+        set((state) => {
+          const curr = resolveLeadTrack(state.project.leadTrack);
+          const maxBeats = state.project.totalBars * 4;
+          return {
+            project: {
+              ...state.project,
+              leadTrack: {
+                ...curr,
+                notes: curr.notes
+                  .map((n) => {
+                    if (n.id !== noteId) return n;
+                    const nextStart = Math.max(
+                      0,
+                      Math.min(maxBeats - 0.125, roundBeat3(patch.startBeat ?? n.startBeat))
+                    );
+                    const nextDur = Math.max(
+                      0.0625,
+                      Math.min(
+                        maxBeats - nextStart,
+                        roundBeat3(patch.durationBeats ?? n.durationBeats)
+                      )
+                    );
+                    return {
+                      ...n,
+                      ...patch,
+                      midi: Math.max(36, Math.min(96, Math.round(patch.midi ?? n.midi))),
+                      startBeat: nextStart,
+                      durationBeats: nextDur,
+                      velocity: Math.max(0.08, Math.min(1.0, patch.velocity ?? n.velocity)),
+                    };
+                  })
+                  .sort((a, b) => a.startBeat - b.startBeat || a.midi - b.midi),
+              },
+            },
+          };
+        }),
+
+      removeLeadNote: (noteId) =>
+        set((state) => {
+          const curr = resolveLeadTrack(state.project.leadTrack);
+          return {
+            project: {
+              ...state.project,
+              leadTrack: {
+                ...curr,
+                notes: curr.notes.filter((n) => n.id !== noteId),
+              },
+            },
+          };
+        }),
+
+      clearLeadNotes: () =>
+        set((state) => {
+          const curr = resolveLeadTrack(state.project.leadTrack);
+          return {
+            project: {
+              ...state.project,
+              leadTrack: {
+                ...curr,
+                notes: [],
+              },
+            },
+          };
+        }),
     }),
     {
       limit: 50,

@@ -2,6 +2,19 @@ export type StretchMode = 'repitch' | 'preserve-pitch';
 export type FilterType = 'highpass' | 'lowpass';
 export type HatPresetType = '909-open' | 'crisp-bright' | 'trashy-fc' | 'tight-closed';
 
+export type ChordQuality = 'maj' | 'min' | 'sus4' | 'sus2' | 'maj7' | 'min7' | '5';
+
+/** 16分リズムグリッドの各ステップ状態: 0=休符, 1=発音(HIT), 2=伸ばし(TIE) */
+export type ChordStepState = 0 | 1 | 2;
+
+export interface CustomChordStep {
+  /** キーのルートからの半音オフセット (0 ~ 11) */
+  rootOffset: number;
+  quality: ChordQuality;
+  /** オクターブ調整 (-1 | 0 | 1) */
+  octaveShift?: number;
+}
+
 export interface AutomationPoint {
   beat: number;
   frequency: number; // 20 ~ 20000 Hz
@@ -75,13 +88,22 @@ export interface BuiltinEvent {
   durationBeats: number;
   volume: number;
   params: {
-    keyRoot?: number;
+    keyRoot?: number; // 0(C) ~ 11(B)
     scale?: 'minor' | 'major';
     progressionId?: string;
     maxDivision?: 8 | 16 | 32;
     pitchRiseSemitones?: number;
     hatPreset?: HatPresetType;
     hatDecay?: number; // ハイハット長さ倍率 (0.4 ~ 1.8)
+    // --- Step C: Supersaw Chords 強化パラメータ ---
+    chordVoices?: number; // レイヤー数 (1 ~ 7)
+    chordDetune?: number; // デチューン幅 cents (0 ~ 45)
+    chordAttackMs?: number; // 立ち上がり (2 ~ 300 ms)
+    chordReleaseMs?: number; // 余韻 (15 ~ 600 ms)
+    chordCutoffHz?: number; // 明るさ LPF (800 ~ 16000 Hz)
+    chordBeatsPerStep?: 2 | 4 | 8; // 1コードあたりの拍数
+    chordPattern?: ChordStepState[]; // 16分音符×16ステップ (1小節ループ)
+    customChords?: CustomChordStep[]; // カスタムコード進行 (最大8コード)
   };
 }
 
@@ -165,5 +187,72 @@ export interface RemixProject {
   };
   vocalChopTrack: VocalChopTrack;
   oneShotTrack?: OneShotTrack;
+  leadTrack?: LeadTrack;
   master: MasterSettings;
+}
+// --- Lead Synth 型定義（ファイル内の適当な場所に追加） ---
+export type LeadWaveform = 'sawtooth' | 'square' | 'triangle';
+export type LeadDriveMode = 'soft' | 'hard' | 'scream' | 'fold';
+export type LeadDelayDivision = '1/8' | '3/16' | '1/4';
+
+export interface LeadNote {
+  id: string;
+  midi: number; // 36 (C2) ~ 96 (C7)
+  startBeat: number;
+  durationBeats: number;
+  velocity: number; // 0.1 ~ 1.0
+  slide?: boolean; // 前の音から滑らかにスライド / しゃくり上げ
+}
+
+export interface LeadSynthParams {
+  presetId: string;
+  // Oscillator
+  waveform: LeadWaveform;
+  unisonVoices: 1 | 3 | 5 | 7;
+  detuneCents: number; // 0 ~ 55
+  stereoWidth: number; // 0 ~ 1
+  subOctaveMix: number; // 0 ~ 1 (-1oct)
+  highOctaveMix: number; // 0 ~ 1 (+1oct)
+  noiseMix: number; // 0 ~ 0.6 (エアノイズ)
+  // Filter & Filter Env
+  filterType: 'lowpass' | 'bandpass';
+  cutoffHz: number; // 250 ~ 18000
+  resonance: number; // 0.5 ~ 16
+  filterEnvAmount: number; // -6000 ~ +12000 Hz
+  filterEnvDecayMs: number; // 15 ~ 800 ms
+  // Amp ADSR
+  attackMs: number; // 1 ~ 250 ms
+  decayMs: number; // 20 ~ 1000 ms
+  sustain: number; // 0 ~ 1
+  releaseMs: number; // 15 ~ 700 ms
+  // Expression
+  monophonic: boolean;
+  glideMs: number; // 0 ~ 250 ms
+  pitchEnvSemitones: number; // -12 ~ +12
+  pitchEnvDecayMs: number; // 5 ~ 150 ms
+  vibratoDepthCents: number; // 0 ~ 80
+  vibratoRateHz: number; // 2 ~ 10
+  vibratoDelayMs: number; // 0 ~ 400
+  // Drive & Tone
+  driveMode: LeadDriveMode;
+  driveAmount: number; // 0 ~ 1
+  toneEqDb: number; // -6 ~ +10 dB (3.2kHz プレゼンス)
+  // Space FX
+  delayMix: number; // 0 ~ 0.7
+  delayDivision: LeadDelayDivision;
+  delayFeedback: number; // 0 ~ 0.75
+  reverbMix: number; // 0 ~ 0.8
+  reverbDecaySec: number; // 0.6 ~ 4.0
+  reverbDucking: number; // 0 ~ 0.95 (鳴っている間リバーブをダッキング)
+}
+
+export interface LeadTrack {
+  volume: number; // 0 ~ 1.5
+  muted: boolean;
+  solo: boolean;
+  duckingAmount: number; // キック連動サイドチェイン (0 ~ 1)
+  keyRoot: number; // 0(C) ~ 11(B)（ガイド表示用）
+  scale: 'minor' | 'major';
+  params: LeadSynthParams;
+  notes: LeadNote[];
 }

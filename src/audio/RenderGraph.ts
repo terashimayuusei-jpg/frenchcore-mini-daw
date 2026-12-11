@@ -1,4 +1,5 @@
 import type { AutomationPoint, RemixProject, StemTrack } from '../types/project';
+import { resolveLeadTrack, scheduleLeadTrack } from './LeadSynthEngine';
 import { resolveKickSlots, resolveOneShotTrack } from '../store/useProjectStore';
 import type { AudioBufferCache } from './AudioBufferCache';
 import { scheduleOneShotTrack } from './OneShotEngine';
@@ -222,12 +223,14 @@ export function scheduleProjectGraph(
   masterGain.connect(destinationNode ?? ctx.destination);
 
   const oneShotTrack = resolveOneShotTrack(project.oneShotTrack);
+  const leadTrack = resolveLeadTrack(project.leadTrack);
 
   const anySolo =
     project.kickTrack.solo ||
     project.stemTracks.some((t) => t.solo) ||
     project.vocalChopTrack.solo ||
-    oneShotTrack.solo;
+    oneShotTrack.solo ||
+    leadTrack.solo;
 
   const isTrackAudible = (muted: boolean, solo: boolean) => {
     if (anySolo) return solo;
@@ -510,6 +513,36 @@ export function scheduleProjectGraph(
       oneShotDuckingNode,
       project.bpm,
       cache,
+      options,
+      sources
+    );
+  }
+  // --- 7. Lead Synth トラック ---
+  if (
+    isTrackAudible(leadTrack.muted, leadTrack.solo) &&
+    leadTrack.notes.length > 0
+  ) {
+    const leadVolumeNode = ctx.createGain();
+    leadVolumeNode.gain.value = leadTrack.volume;
+
+    const leadDuckingNode = ctx.createGain();
+    scheduleDuckingEnvelope(
+      leadDuckingNode.gain,
+      activeKickBeats,
+      leadTrack.duckingAmount,
+      0.56,
+      secPerBeat,
+      options
+    );
+
+    leadDuckingNode.connect(leadVolumeNode);
+    leadVolumeNode.connect(masterInput);
+
+    scheduleLeadTrack(
+      ctx,
+      leadTrack,
+      leadDuckingNode,
+      project.bpm,
       options,
       sources
     );

@@ -1,4 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+// import に追加
+import { LeadSynthPanel } from './components/LeadSynthPanel';
 import {
   ONE_SHOT_COLOR_PALETTE,
   resolveKickSlots,
@@ -701,7 +703,14 @@ export default function App() {
           onZoomChange={handleZoomChange}
           onStatusMessage={setStatusMessage}
         />
-
+        {/* SynthPresetPanel のすぐ下などに追加 */}
+        <LeadSynthPanel
+          pixelsPerBeat={pixelsPerBeat}
+          scrollLeft={scrollLeft}
+          onScrollLeftChange={handleScrollLeftChange}
+          onZoomChange={handleZoomChange}
+          onStatusMessage={setStatusMessage}
+        />
         <KickLane
           pixelsPerBeat={pixelsPerBeat}
           scrollLeft={scrollLeft}

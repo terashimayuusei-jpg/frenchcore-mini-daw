@@ -1,901 +1,830 @@
-import type { BuiltinEvent, BuiltinEventType, HatPresetType } from '../types/project';
+import type {
+  BuiltinEvent,
+  BuiltinEventType,
+  ChordQuality,
+  ChordStepState,
+  CustomChordStep,
+  HatPresetType,
+} from '../types/project';
 import type { ScheduleOptions } from './RenderGraph';
 
-const FADE_SEC = 0.004; // クリックノイズ防止用の4msフェード
-
-export interface HatPresetMeta {
-  id: HatPresetType;
-  label: string;
-  shortLabel: string;
-  description: string;
-  baseDurationSec: number;
-  hpHz: number;
-  hpQ: number;
-  peakHz: number;
-  peakGainDb: number;
-  peakQ: number;
-  metalFreqs: number[];
-  metalLevel: number;
-  noiseLevel: number;
-  drive: number; // 1.0 = クリーン, >1.0 = サチュレーション歪み
-  outputTrim: number;
-}
-
-export const HAT_PRESETS: readonly HatPresetMeta[] = [
-  {
-    id: '909-open',
-    label: '909 Open',
-    shortLabel: '909',
-    description: '王道のオープンハイハット。芯のある金属感と抜けの良さ',
-    baseDurationSec: 0.095,
-    hpHz: 8500,
-    hpQ: 1.05,
-    peakHz: 11200,
-    peakGainDb: 6.0,
-    peakQ: 2.2,
-    metalFreqs: [8420, 9680],
-    metalLevel: 0.09,
-    noiseLevel: 1.0,
-    drive: 1.0,
-    outputTrim: 0.56,
-  },
-  {
-    id: 'crisp-bright',
-    label: 'Crisp Bright',
-    shortLabel: 'Crisp',
-    description: '超高域がキラッと抜ける鋭く現代的なハイハット',
-    baseDurationSec: 0.078,
-    hpHz: 10600,
-    hpQ: 0.9,
-    peakHz: 13600,
-    peakGainDb: 7.5,
-    peakQ: 1.8,
-    metalFreqs: [10950, 12740],
-    metalLevel: 0.06,
-    noiseLevel: 1.08,
-    drive: 1.0,
-    outputTrim: 0.54,
-  },
-  {
-    id: 'trashy-fc',
-    label: 'Trashy FC',
-    shortLabel: 'Trashy',
-    description: '歪み＆中低めの金属ピークで暴れるFrenchcore向けレイヴハット',
-    baseDurationSec: 0.115,
-    hpHz: 6600,
-    hpQ: 1.3,
-    peakHz: 8900,
-    peakGainDb: 8.0,
-    peakQ: 2.8,
-    metalFreqs: [6840, 7930, 9410],
-    metalLevel: 0.14,
-    noiseLevel: 0.96,
-    drive: 2.4,
-    outputTrim: 0.5,
-  },
-  {
-    id: 'tight-closed',
-    label: 'Tight Closed',
-    shortLabel: 'Tight',
-    description: '短く歯切れの良いタイトなクローズド系ハイハット',
-    baseDurationSec: 0.044,
-    hpHz: 9400,
-    hpQ: 1.0,
-    peakHz: 12100,
-    peakGainDb: 5.0,
-    peakQ: 2.0,
-    metalFreqs: [9320],
-    metalLevel: 0.07,
-    noiseLevel: 1.0,
-    drive: 1.0,
-    outputTrim: 0.62,
-  },
+export const NOTE_NAMES = [
+  'C',
+  'C#',
+  'D',
+  'D#',
+  'E',
+  'F',
+  'F#',
+  'G',
+  'G#',
+  'A',
+  'A#',
+  'B',
 ] as const;
 
-export function getHatPresetById(id?: HatPresetType): HatPresetMeta {
-  return HAT_PRESETS.find((p) => p.id === id) ?? HAT_PRESETS[0];
-}
+export const CHORD_QUALITY_INTERVALS: Record<ChordQuality, readonly number[]> = {
+  maj: [0, 4, 7],
+  min: [0, 3, 7],
+  sus4: [0, 5, 7],
+  sus2: [0, 2, 7],
+  maj7: [0, 4, 7, 11],
+  min7: [0, 3, 7, 10],
+  '5': [0, 7, 12],
+};
+
+export const CHORD_QUALITY_LABELS: Record<ChordQuality, string> = {
+  maj: '',
+  min: 'm',
+  sus4: 'sus4',
+  sus2: 'sus2',
+  maj7: 'maj7',
+  min7: 'm7',
+  '5': '5',
+};
 
 export interface ChordProgressionPreset {
-  id: 'royal' | 'komuro' | 'frenchcore-minor' | 'canon-rise';
-  name: string;
-  romanLabel: string;
-  degrees: [number, number, number, number];
-  defaultScale: 'major' | 'minor';
-  forceMajorDegrees?: number[];
+  id: string;
+  label: string;
+  minor: CustomChordStep[];
+  major: CustomChordStep[];
 }
 
-export const CHORD_PROGRESSIONS: readonly ChordProgressionPreset[] = [
+export const CHORD_PROGRESSION_PRESETS: readonly ChordProgressionPreset[] = [
   {
-    id: 'royal',
-    name: '王道進行',
-    romanLabel: 'IV - V - iii - vi',
-    degrees: [3, 4, 2, 5],
-    defaultScale: 'major',
+    id: 'anthem',
+    label: '王道アンセム (i-VI-III-VII / I-V-vi-IV)',
+    minor: [
+      { rootOffset: 0, quality: 'min', octaveShift: 0 },
+      { rootOffset: 8, quality: 'maj', octaveShift: 0 },
+      { rootOffset: 3, quality: 'maj', octaveShift: 0 },
+      { rootOffset: 10, quality: 'maj', octaveShift: 0 },
+    ],
+    major: [
+      { rootOffset: 0, quality: 'maj', octaveShift: 0 },
+      { rootOffset: 7, quality: 'maj', octaveShift: 0 },
+      { rootOffset: 9, quality: 'min', octaveShift: 0 },
+      { rootOffset: 5, quality: 'maj', octaveShift: 0 },
+    ],
   },
   {
     id: 'komuro',
-    name: '小室進行',
-    romanLabel: 'vi - IV - V - I',
-    degrees: [5, 3, 4, 0],
-    defaultScale: 'major',
+    label: '小室進行 (i-VI-VII-i / vi-IV-V-I)',
+    minor: [
+      { rootOffset: 0, quality: 'min', octaveShift: 0 },
+      { rootOffset: 8, quality: 'maj', octaveShift: 0 },
+      { rootOffset: 10, quality: 'maj', octaveShift: 0 },
+      { rootOffset: 0, quality: 'min', octaveShift: 0 },
+    ],
+    major: [
+      { rootOffset: 9, quality: 'min', octaveShift: 0 },
+      { rootOffset: 5, quality: 'maj', octaveShift: 0 },
+      { rootOffset: 7, quality: 'maj', octaveShift: 0 },
+      { rootOffset: 0, quality: 'maj', octaveShift: 0 },
+    ],
   },
   {
-    id: 'frenchcore-minor',
-    name: 'Frenchcore定番マイナー進行',
-    romanLabel: 'i - VI - III - VII',
-    degrees: [0, 5, 2, 6],
-    defaultScale: 'minor',
+    id: 'royal-road',
+    label: '王道J-POP (VI-VII-v-i / IV-V-iii-vi)',
+    minor: [
+      { rootOffset: 8, quality: 'maj', octaveShift: 0 },
+      { rootOffset: 10, quality: 'maj', octaveShift: 0 },
+      { rootOffset: 7, quality: 'min', octaveShift: 0 },
+      { rootOffset: 0, quality: 'min', octaveShift: 0 },
+    ],
+    major: [
+      { rootOffset: 5, quality: 'maj', octaveShift: 0 },
+      { rootOffset: 7, quality: 'maj', octaveShift: 0 },
+      { rootOffset: 4, quality: 'min', octaveShift: 0 },
+      { rootOffset: 9, quality: 'min', octaveShift: 0 },
+    ],
   },
   {
-    id: 'canon-rise',
-    name: 'カノン系上昇進行',
-    romanLabel: 'i - VII - VI - V',
-    degrees: [0, 6, 5, 4],
-    defaultScale: 'minor',
-    forceMajorDegrees: [4],
+    id: 'euphoric',
+    label: 'ユーフォリック上昇 (VI-VII-i-III)',
+    minor: [
+      { rootOffset: 8, quality: 'maj', octaveShift: 0 },
+      { rootOffset: 10, quality: 'maj', octaveShift: 0 },
+      { rootOffset: 0, quality: 'min', octaveShift: 0 },
+      { rootOffset: 3, quality: 'maj', octaveShift: 0 },
+    ],
+    major: [
+      { rootOffset: 5, quality: 'maj', octaveShift: 0 },
+      { rootOffset: 7, quality: 'maj', octaveShift: 0 },
+      { rootOffset: 9, quality: 'min', octaveShift: 0 },
+      { rootOffset: 0, quality: 'maj', octaveShift: 0 },
+    ],
   },
-] as const;
+  {
+    id: 'dark-fc',
+    label: 'ダーク系 (i-VII-VI-V)',
+    minor: [
+      { rootOffset: 0, quality: 'min', octaveShift: 0 },
+      { rootOffset: 10, quality: 'maj', octaveShift: 0 },
+      { rootOffset: 8, quality: 'maj', octaveShift: 0 },
+      { rootOffset: 7, quality: 'maj', octaveShift: 0 },
+    ],
+    major: [
+      { rootOffset: 9, quality: 'min', octaveShift: 0 },
+      { rootOffset: 7, quality: 'maj', octaveShift: 0 },
+      { rootOffset: 5, quality: 'maj', octaveShift: 0 },
+      { rootOffset: 4, quality: 'maj', octaveShift: 0 },
+    ],
+  },
+];
 
-export interface PresetMeta {
-  type: BuiltinEventType;
+export interface ChordRhythmPreset {
+  id: string;
   label: string;
-  shortLabel: string;
-  color: string;
-  defaultDurationBeats: number;
-  defaultVolume: number;
-  description: string;
+  pattern: ChordStepState[];
 }
 
-export const BUILTIN_PRESET_META: readonly PresetMeta[] = [
-  {
-    type: 'riser-noise',
-    label: 'Riser Noise',
-    shortLabel: 'Riser',
-    color: '#22d3ee',
-    defaultDurationBeats: 16,
-    defaultVolume: 0.85,
-    description: 'ホワイトノイズ + HPF/BPFスイープ上昇 + クレッシェンド',
-  },
-  {
-    type: 'impact',
-    label: 'Drop Impact',
-    shortLabel: 'Impact',
-    color: '#fb923c',
-    defaultDurationBeats: 4,
-    defaultVolume: 0.95,
-    description: '120Hz→30Hzサブ降下 + 高域ノイズ + 自動生成IRリバーブ',
-  },
-  {
-    type: 'snare-buildup',
-    label: 'Snare Buildup',
-    shortLabel: 'Snare',
-    color: '#fbbf24',
-    defaultDurationBeats: 16,
-    defaultVolume: 0.9,
-    description: '8分→16分→32分自動加速ロール + ピッチ＆HPF上昇',
-  },
-  {
-    type: 'offbeat-hat',
-    label: 'Offbeat Hat',
-    shortLabel: 'OffHat',
-    color: '#34d399',
-    defaultDurationBeats: 16,
-    defaultVolume: 0.75,
-    description: '拍裏(+0.5拍)自動配置のハイハット（4種類の音色＆長さ調整対応）',
-  },
-  {
-    type: 'supersaw-chords',
-    label: 'Supersaw Chords',
-    shortLabel: 'Chords',
-    color: '#a78bfa',
-    defaultDurationBeats: 16,
-    defaultVolume: 0.85,
-    description: '5〜7デチューンSawパン振り + LPF + 内蔵リバーブのコード進行',
-  },
-] as const;
+export const DEFAULT_CHORD_PATTERN: ChordStepState[] = [
+  1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+];
 
-const NOTE_NAMES_SHARP = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
-const MAJOR_SCALE = [0, 2, 4, 5, 7, 9, 11];
-const MINOR_SCALE = [0, 2, 3, 5, 7, 8, 10];
+export const CHORD_RHYTHM_PRESETS: readonly ChordRhythmPreset[] = [
+  {
+    id: 'sustain',
+    label: 'ベタ伸ばし',
+    pattern: [1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2],
+  },
+  {
+    id: 'fc-332',
+    label: '王道3-3-2',
+    pattern: [1, 2, 0, 1, 2, 0, 1, 0, 1, 2, 0, 1, 2, 0, 1, 0],
+  },
+  {
+    id: 'offbeat',
+    label: '裏打ち',
+    pattern: [0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0],
+  },
+  {
+    id: 'trance-gate',
+    label: 'ゲート刻み',
+    pattern: [1, 0, 1, 1, 0, 1, 0, 1, 1, 0, 1, 1, 0, 1, 1, 0],
+  },
+  {
+    id: 'eighth',
+    label: '8分連打',
+    pattern: [1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0],
+  },
+  {
+    id: 'sixteenth',
+    label: '16分連打',
+    pattern: [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+  },
+];
 
-export function midiToFreq(midi: number): number {
+export interface ResolvedChordConfig {
+  keyRoot: number;
+  scale: 'minor' | 'major';
+  progressionId: string;
+  voices: number;
+  detune: number;
+  attackMs: number;
+  releaseMs: number;
+  cutoffHz: number;
+  beatsPerStep: 2 | 4 | 8;
+  pattern: ChordStepState[];
+  chords: CustomChordStep[];
+}
+
+export function normalizeKeyRoot(raw?: number): number {
+  const n = typeof raw === 'number' && Number.isFinite(raw) ? Math.round(raw) : 9;
+  return ((n % 12) + 12) % 12;
+}
+
+export function getPresetChords(
+  progressionId: string | undefined,
+  scale: 'minor' | 'major'
+): CustomChordStep[] {
+  const found =
+    CHORD_PROGRESSION_PRESETS.find((p) => p.id === progressionId) ??
+    CHORD_PROGRESSION_PRESETS[0];
+  return found[scale].map((c) => ({ ...c }));
+}
+
+export function formatChordName(keyRoot: number, step: CustomChordStep): string {
+  const rootPitch = (normalizeKeyRoot(keyRoot) + ((step.rootOffset % 12) + 12)) % 12;
+  return `${NOTE_NAMES[rootPitch]}${CHORD_QUALITY_LABELS[step.quality]}`;
+}
+
+export function resolveChordConfig(params: BuiltinEvent['params']): ResolvedChordConfig {
+  const keyRoot = normalizeKeyRoot(params.keyRoot);
+  const scale: 'minor' | 'major' = params.scale === 'major' ? 'major' : 'minor';
+  const progressionId = params.progressionId ?? 'anthem';
+  const voices = Math.max(1, Math.min(7, Math.round(params.chordVoices ?? 5)));
+  const detune = Math.max(0, Math.min(45, params.chordDetune ?? 18));
+  const attackMs = Math.max(2, Math.min(300, params.chordAttackMs ?? 8));
+  const releaseMs = Math.max(15, Math.min(600, params.chordReleaseMs ?? 120));
+  const cutoffHz = Math.max(800, Math.min(16000, params.chordCutoffHz ?? 9000));
+  const beatsPerStep: 2 | 4 | 8 =
+    params.chordBeatsPerStep === 2 || params.chordBeatsPerStep === 8
+      ? params.chordBeatsPerStep
+      : 4;
+
+  const rawPat = params.chordPattern;
+  const pattern: ChordStepState[] =
+    Array.isArray(rawPat) && rawPat.length === 16
+      ? rawPat.map((v) => (v === 1 || v === 2 ? v : 0))
+      : [...DEFAULT_CHORD_PATTERN];
+
+  const chords: CustomChordStep[] =
+    Array.isArray(params.customChords) && params.customChords.length > 0
+      ? params.customChords.map((c) => ({
+          rootOffset: ((Math.round(c.rootOffset) % 12) + 12) % 12,
+          quality: CHORD_QUALITY_INTERVALS[c.quality] ? c.quality : 'min',
+          octaveShift:
+            c.octaveShift === -1 || c.octaveShift === 1 ? c.octaveShift : 0,
+        }))
+      : getPresetChords(progressionId, scale);
+
+  return {
+    keyRoot,
+    scale,
+    progressionId,
+    voices,
+    detune,
+    attackMs,
+    releaseMs,
+    cutoffHz,
+    beatsPerStep,
+    pattern,
+    chords,
+  };
+}
+
+function midiToFreq(midi: number): number {
   return 440 * Math.pow(2, (midi - 69) / 12);
 }
 
-export function midiToNoteName(midi: number): string {
-  const pc = ((midi % 12) + 12) % 12;
-  const octave = Math.floor(midi / 12) - 1;
-  return `${NOTE_NAMES_SHARP[pc]}${octave}`;
+function getChordMidiNotes(keyRoot: number, chord: CustomChordStep): number[] {
+  const baseMidi =
+    48 + normalizeKeyRoot(keyRoot) + chord.rootOffset + (chord.octaveShift ?? 0) * 12;
+  const normalizedBase = baseMidi > 64 ? baseMidi - 12 : baseMidi;
+  const intervals = CHORD_QUALITY_INTERVALS[chord.quality] ?? CHORD_QUALITY_INTERVALS.min;
+  return intervals.map((semi) => normalizedBase + semi);
 }
 
-export function getChordProgressionById(id?: string): ChordProgressionPreset {
-  return CHORD_PROGRESSIONS.find((p) => p.id === id) ?? CHORD_PROGRESSIONS[2];
-}
+// ノイズバッファ生成（コンテキストごとにキャッシュ）
+const noiseBufferCache = new WeakMap<BaseAudioContext, AudioBuffer>();
 
-export function resolveProgressionChords(
-  progressionId: string | undefined,
-  keyRoot = 53,
-  scaleOverride?: 'major' | 'minor'
-): Array<{ label: string; notes: number[] }> {
-  const preset = getChordProgressionById(progressionId);
-  const scale = scaleOverride ?? preset.defaultScale;
-  const intervals = scale === 'major' ? MAJOR_SCALE : MINOR_SCALE;
-
-  return preset.degrees.map((degree) => {
-    const rootInterval = intervals[degree % 7];
-    const thirdDegree = (degree + 2) % 7;
-    const fifthDegree = (degree + 4) % 7;
-
-    let thirdInterval = intervals[thirdDegree] + (degree + 2 >= 7 ? 12 : 0);
-    const fifthInterval = intervals[fifthDegree] + (degree + 4 >= 7 ? 12 : 0);
-
-    if (scale === 'minor' && preset.forceMajorDegrees?.includes(degree)) {
-      thirdInterval = rootInterval + 4;
-    }
-
-    const thirdSemi = thirdInterval - rootInterval;
-    const fifthSemi = fifthInterval - rootInterval;
-
-    const rootPc = (((keyRoot + rootInterval) % 12) + 12) % 12;
-    let suffix = '';
-    if (thirdSemi === 3 && fifthSemi === 6) suffix = 'dim';
-    else if (thirdSemi === 3) suffix = 'm';
-    const label = `${NOTE_NAMES_SHARP[rootPc]}${suffix}`;
-
-    const foldedBassOffset = rootInterval >= 9 ? rootInterval - 12 : rootInterval;
-    const bassMidi = keyRoot + foldedBassOffset;
-
-    const foldUpper = (midi: number): number => {
-      let m = midi;
-      while (m < keyRoot + 8) m += 12;
-      while (m > keyRoot + 23) m -= 12;
-      return m;
-    };
-
-    const upperRoot = foldUpper(keyRoot + rootInterval + 12);
-    const upperThird = foldUpper(keyRoot + thirdInterval + 12);
-    const upperFifth = foldUpper(keyRoot + fifthInterval + 12);
-
-    const uniqueUpper = Array.from(new Set([upperRoot, upperThird, upperFifth])).sort(
-      (a, b) => a - b
-    );
-
-    return {
-      label,
-      notes: [bassMidi, ...uniqueUpper],
-    };
-  });
-}
-
-function createSeededRandom(seed: number): () => number {
-  let a = seed >>> 0;
-  return () => {
-    a = (a + 0x6d2b79f5) | 0;
-    let t = Math.imul(a ^ (a >>> 15), 1 | a);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
-
-function createSaturationCurve(drive: number): Float32Array<ArrayBuffer> {
-  const samples = 2048;
-  const curve = new Float32Array(new ArrayBuffer(samples * 4));
-  const d = Math.max(1.0, drive);
-  const norm = Math.tanh(d);
-  for (let i = 0; i < samples; i++) {
-    const x = (i * 2) / samples - 1;
-    curve[i] = Math.tanh(x * d) / norm;
-  }
-  return curve;
-}
-
-interface ContextSynthBuffers {
-  whiteNoise: AudioBuffer;
-  impactReverbIR: AudioBuffer;
-  supersawReverbIR: AudioBuffer;
-  trashyCurve: Float32Array<ArrayBuffer>;
-}
-
-const contextBufferCache = new WeakMap<BaseAudioContext, ContextSynthBuffers>();
-
-function createStereoWhiteNoise(ctx: BaseAudioContext, durationSec: number): AudioBuffer {
-  const length = Math.max(1, Math.floor(ctx.sampleRate * durationSec));
-  const buffer = ctx.createBuffer(2, length, ctx.sampleRate);
-  const rand = createSeededRandom(0x51a9c0de);
-
-  for (let ch = 0; ch < 2; ch++) {
-    const data = buffer.getChannelData(ch);
-    for (let i = 0; i < length; i++) {
-      data[i] = rand() * 2 - 1;
-    }
-  }
-  return buffer;
-}
-
-function createReverbIR(
-  ctx: BaseAudioContext,
-  durationSec: number,
-  decayPower: number,
-  preDelaySec: number,
-  dampingAlpha: number,
-  seed: number
-): AudioBuffer {
-  const sampleRate = ctx.sampleRate;
-  const length = Math.max(1, Math.floor(sampleRate * durationSec));
-  const preDelaySamples = Math.floor(sampleRate * preDelaySec);
-  const buffer = ctx.createBuffer(2, length, sampleRate);
-  const rand = createSeededRandom(seed);
-
-  for (let ch = 0; ch < 2; ch++) {
-    const data = buffer.getChannelData(ch);
-    let lpState = 0;
-    for (let i = 0; i < length; i++) {
-      if (i < preDelaySamples) {
-        data[i] = 0;
-        continue;
-      }
-      const t = (i - preDelaySamples) / Math.max(1, length - preDelaySamples);
-      const env = Math.pow(1 - t, decayPower);
-      const raw = (rand() * 2 - 1) * env;
-      const damp = Math.min(0.95, dampingAlpha + t * 0.35);
-      lpState = lpState * damp + raw * (1 - damp);
-      data[i] = lpState * 1.4;
-    }
-  }
-  return buffer;
-}
-
-function getContextSynthBuffers(ctx: BaseAudioContext): ContextSynthBuffers {
-  const cached = contextBufferCache.get(ctx);
+function getNoiseBuffer(ctx: BaseAudioContext): AudioBuffer {
+  const cached = noiseBufferCache.get(ctx);
   if (cached) return cached;
-
-  const created: ContextSynthBuffers = {
-    whiteNoise: createStereoWhiteNoise(ctx, 4.0),
-    impactReverbIR: createReverbIR(ctx, 1.15, 2.8, 0.006, 0.32, 0x1a2b3c4d),
-    supersawReverbIR: createReverbIR(ctx, 2.2, 2.3, 0.014, 0.45, 0x9f8e7d6c),
-    trashyCurve: createSaturationCurve(2.4),
-  };
-  contextBufferCache.set(ctx, created);
-  return created;
+  const length = Math.floor(ctx.sampleRate * 4);
+  const buffer = ctx.createBuffer(2, length, ctx.sampleRate);
+  for (let ch = 0; ch < 2; ch++) {
+    const data = buffer.getChannelData(ch);
+    for (let i = 0; i < length; i++) {
+      data[i] = Math.random() * 2 - 1;
+    }
+  }
+  noiseBufferCache.set(ctx, buffer);
+  return buffer;
 }
 
-// --- 1. ホワイトノイズライザー (riser-noise) ---
+// --- 1. Riser Noise ---
 function scheduleRiserNoise(
   ctx: BaseAudioContext,
-  event: BuiltinEvent,
-  effectiveVolume: number,
-  destination: AudioNode,
+  ev: BuiltinEvent,
+  dest: AudioNode,
   secPerBeat: number,
   options: ScheduleOptions,
   sources: AudioScheduledSourceNode[],
-  buffers: ContextSynthBuffers
+  gainMul: number
 ): void {
   const { startBeat, endBeat, baseTime } = options;
-  const evStart = event.startBeat;
-  const evEnd = event.startBeat + event.durationBeats;
-  if (evEnd <= startBeat || evStart >= endBeat || event.durationBeats <= 0.01) return;
+  const evStart = ev.startBeat;
+  const evEnd = ev.startBeat + ev.durationBeats;
+  if (evEnd <= startBeat || evStart >= endBeat) return;
 
   const playStart = Math.max(startBeat, evStart);
   const playEnd = Math.min(endBeat, evEnd);
-  const playDurSec = (playEnd - playStart) * secPerBeat;
-  if (playDurSec <= 0.008) return;
-
-  const p0 = (playStart - evStart) / event.durationBeats;
-  const p1 = (playEnd - evStart) / event.durationBeats;
   const when = baseTime + (playStart - startBeat) * secPerBeat;
-  const stopAt = when + playDurSec;
+  const dur = (playEnd - playStart) * secPerBeat;
+  if (dur <= 0.01) return;
 
-  const noiseSrc = ctx.createBufferSource();
-  noiseSrc.buffer = buffers.whiteNoise;
-  noiseSrc.loop = true;
+  const totalDur = Math.max(0.05, ev.durationBeats * secPerBeat);
+  const progressStart = Math.max(0, Math.min(1, (playStart - evStart) / ev.durationBeats));
+  const progressEnd = Math.max(0, Math.min(1, (playEnd - evStart) / ev.durationBeats));
 
-  const hpFilter = ctx.createBiquadFilter();
-  hpFilter.type = 'highpass';
-  hpFilter.Q.value = 1.2;
-  const hpStartHz = 140 * Math.pow(5200 / 140, p0);
-  const hpEndHz = 140 * Math.pow(5200 / 140, p1);
-  hpFilter.frequency.setValueAtTime(hpStartHz, when);
-  hpFilter.frequency.exponentialRampToValueAtTime(Math.max(20, hpEndHz), stopAt);
+  const src = ctx.createBufferSource();
+  src.buffer = getNoiseBuffer(ctx);
+  src.loop = true;
 
-  const bpFilter = ctx.createBiquadFilter();
-  bpFilter.type = 'bandpass';
-  bpFilter.Q.value = 2.4;
-  const bpStartHz = 240 * Math.pow(10500 / 240, p0);
-  const bpEndHz = 240 * Math.pow(10500 / 240, p1);
-  bpFilter.frequency.setValueAtTime(bpStartHz, when);
-  bpFilter.frequency.exponentialRampToValueAtTime(Math.max(20, bpEndHz), stopAt);
+  const filter = ctx.createBiquadFilter();
+  filter.type = 'bandpass';
+  filter.Q.value = 1.6;
+  const startFreq = 220 * Math.pow(45, progressStart);
+  const endFreq = 220 * Math.pow(45, progressEnd);
+  filter.frequency.setValueAtTime(Math.min(18000, startFreq), when);
+  filter.frequency.exponentialRampToValueAtTime(
+    Math.min(18000, Math.max(startFreq + 1, endFreq)),
+    when + dur
+  );
 
-  const hpGain = ctx.createGain();
-  hpGain.gain.value = 0.48;
-  const bpGain = ctx.createGain();
-  bpGain.gain.value = 0.65;
+  const g = ctx.createGain();
+  const peak = Math.max(0.001, ev.volume * gainMul * 0.55);
+  const startAmp = Math.max(0.001, peak * Math.pow(progressStart, 1.5));
+  const endAmp = Math.max(0.001, peak * Math.pow(progressEnd, 1.5));
+  g.gain.setValueAtTime(startAmp, when);
+  g.gain.linearRampToValueAtTime(endAmp, Math.max(when + 0.005, when + dur - 0.015));
+  g.gain.linearRampToValueAtTime(0.0001, when + dur);
 
-  const envGain = ctx.createGain();
-  const vol = Math.max(0, effectiveVolume);
-  const fade = Math.min(FADE_SEC, playDurSec * 0.25);
+  src.connect(filter);
+  filter.connect(g);
+  g.connect(dest);
 
-  const gainAtProgress = (p: number) => vol * (0.03 + 0.85 * Math.pow(p, 1.7));
-  envGain.gain.setValueAtTime(0, when);
-  envGain.gain.linearRampToValueAtTime(gainAtProgress(p0), when + fade);
-
-  const segments = 6;
-  for (let i = 1; i <= segments; i++) {
-    const frac = i / segments;
-    const t = when + fade + (playDurSec - fade * 2) * frac;
-    if (t > when + fade + 0.001 && t < stopAt - fade) {
-      const p = p0 + (p1 - p0) * frac;
-      envGain.gain.linearRampToValueAtTime(gainAtProgress(p), t);
-    }
-  }
-  envGain.gain.linearRampToValueAtTime(gainAtProgress(p1), stopAt - fade);
-  envGain.gain.linearRampToValueAtTime(0, stopAt);
-
-  noiseSrc.connect(hpFilter);
-  noiseSrc.connect(bpFilter);
-  hpFilter.connect(hpGain);
-  bpFilter.connect(bpGain);
-  hpGain.connect(envGain);
-  bpGain.connect(envGain);
-  envGain.connect(destination);
-
-  const offsetInNoise = ((playStart - evStart) * secPerBeat) % buffers.whiteNoise.duration;
-  noiseSrc.start(when, Math.max(0, offsetInNoise));
-  noiseSrc.stop(stopAt + 0.004);
-  sources.push(noiseSrc);
+  src.start(when, (progressStart * totalDur) % 3.5);
+  src.stop(when + dur + 0.01);
+  sources.push(src);
 }
 
-// --- 2. ドロップ頭インパクト (impact) ---
+// --- 2. Impact ---
 function scheduleImpact(
   ctx: BaseAudioContext,
-  event: BuiltinEvent,
-  effectiveVolume: number,
-  destination: AudioNode,
+  ev: BuiltinEvent,
+  dest: AudioNode,
   secPerBeat: number,
   options: ScheduleOptions,
   sources: AudioScheduledSourceNode[],
-  buffers: ContextSynthBuffers
+  gainMul: number
 ): void {
   const { startBeat, endBeat, baseTime } = options;
-  if (event.startBeat < startBeat - 0.001 || event.startBeat >= endBeat) return;
+  const evStart = ev.startBeat;
+  const evEnd = ev.startBeat + ev.durationBeats;
+  if (evStart < startBeat || evStart >= endBeat) return;
 
-  const when = baseTime + Math.max(0, event.startBeat - startBeat) * secPerBeat;
-  const rangeEndTime = baseTime + (endBeat - startBeat) * secPerBeat;
-  const eventEndTime = when + Math.max(event.durationBeats * secPerBeat, 0.4);
-  const stopAt = Math.min(rangeEndTime, eventEndTime);
-  const availSec = stopAt - when;
-  if (availSec <= 0.015) return;
+  const when = baseTime + (evStart - startBeat) * secPerBeat;
+  const dur = Math.min(evEnd, endBeat) - evStart;
+  const durSec = Math.max(0.15, dur * secPerBeat);
+  const vol = Math.max(0.001, ev.volume * gainMul);
 
-  const impactBus = ctx.createGain();
-  const busVol = Math.max(0, effectiveVolume) * 0.92;
-  const fade = Math.min(FADE_SEC, availSec * 0.2);
-  impactBus.gain.setValueAtTime(0, when);
-  impactBus.gain.linearRampToValueAtTime(busVol, when + fade);
-  impactBus.gain.setValueAtTime(busVol, stopAt - fade);
-  impactBus.gain.linearRampToValueAtTime(0, stopAt);
-  impactBus.connect(destination);
+  // サブドロップ
+  const osc = ctx.createOscillator();
+  osc.type = 'sine';
+  osc.frequency.setValueAtTime(140, when);
+  osc.frequency.exponentialRampToValueAtTime(34, when + Math.min(0.65, durSec));
 
-  const subOsc = ctx.createOscillator();
-  subOsc.type = 'sine';
-  const pitchDropEnd = when + Math.min(0.42, availSec);
-  subOsc.frequency.setValueAtTime(120, when);
-  subOsc.frequency.exponentialRampToValueAtTime(30, Math.max(when + 0.01, pitchDropEnd));
-
-  const subDur = Math.min(0.9, availSec);
   const subGain = ctx.createGain();
-  subGain.gain.setValueAtTime(0, when);
-  subGain.gain.linearRampToValueAtTime(0.85, when + 0.004);
-  subGain.gain.exponentialRampToValueAtTime(0.001, Math.max(when + 0.01, when + subDur - 0.005));
-  subGain.gain.linearRampToValueAtTime(0, when + subDur);
+  subGain.gain.setValueAtTime(0.0001, when);
+  subGain.gain.linearRampToValueAtTime(vol * 0.8, when + 0.004);
+  subGain.gain.exponentialRampToValueAtTime(0.0001, when + Math.min(1.2, durSec));
 
-  subOsc.connect(subGain);
-  subGain.connect(impactBus);
-  subOsc.start(when);
-  subOsc.stop(when + subDur + 0.004);
-  sources.push(subOsc);
+  osc.connect(subGain);
+  subGain.connect(dest);
+  osc.start(when);
+  osc.stop(when + Math.min(1.25, durSec + 0.02));
+  sources.push(osc);
 
-  const noiseDur = Math.min(0.65, availSec);
-  const noiseSrc = ctx.createBufferSource();
-  noiseSrc.buffer = buffers.whiteNoise;
-  noiseSrc.loop = true;
+  // ノイズバースト
+  const noise = ctx.createBufferSource();
+  noise.buffer = getNoiseBuffer(ctx);
+  noise.loop = true;
 
-  const noiseHp = ctx.createBiquadFilter();
-  noiseHp.type = 'highpass';
-  noiseHp.frequency.setValueAtTime(1800, when);
-  noiseHp.frequency.exponentialRampToValueAtTime(4200, Math.max(when + 0.01, when + noiseDur));
-  noiseHp.Q.value = 0.8;
+  const lpf = ctx.createBiquadFilter();
+  lpf.type = 'lowpass';
+  lpf.frequency.setValueAtTime(11000, when);
+  lpf.frequency.exponentialRampToValueAtTime(380, when + durSec);
 
   const noiseGain = ctx.createGain();
-  noiseGain.gain.setValueAtTime(0, when);
-  noiseGain.gain.linearRampToValueAtTime(0.58, when + 0.004);
-  noiseGain.gain.exponentialRampToValueAtTime(
-    0.001,
-    Math.max(when + 0.01, when + noiseDur - 0.005)
-  );
-  noiseGain.gain.linearRampToValueAtTime(0, when + noiseDur);
+  noiseGain.gain.setValueAtTime(0.0001, when);
+  noiseGain.gain.linearRampToValueAtTime(vol * 0.55, when + 0.006);
+  noiseGain.gain.exponentialRampToValueAtTime(0.0001, when + durSec);
 
-  noiseSrc.connect(noiseHp);
-  noiseHp.connect(noiseGain);
-  noiseGain.connect(impactBus);
-  noiseSrc.start(when, 0.25);
-  noiseSrc.stop(when + noiseDur + 0.004);
-  sources.push(noiseSrc);
-
-  const reverbSendHp = ctx.createBiquadFilter();
-  reverbSendHp.type = 'highpass';
-  reverbSendHp.frequency.value = 180;
-
-  const convolver = ctx.createConvolver();
-  convolver.buffer = buffers.impactReverbIR;
-
-  const wetGain = ctx.createGain();
-  wetGain.gain.value = 0.55;
-
-  subGain.connect(reverbSendHp);
-  noiseGain.connect(reverbSendHp);
-  reverbSendHp.connect(convolver);
-  convolver.connect(wetGain);
-  wetGain.connect(impactBus);
+  noise.connect(lpf);
+  lpf.connect(noiseGain);
+  noiseGain.connect(dest);
+  noise.start(when);
+  noise.stop(when + durSec + 0.02);
+  sources.push(noise);
 }
 
-// --- 3. 自動ビルドアップスネアロール (snare-buildup) ---
-export function computeSnareRollHits(
-  durationBeats: number,
-  maxDivision: 8 | 16 | 32 = 32
-): Array<{ offsetBeat: number; stepBeats: number; progress: number }> {
-  const hits: Array<{ offsetBeat: number; stepBeats: number; progress: number }> = [];
-  if (durationBeats <= 0.05) return hits;
-
-  let offset = 0;
-  while (offset < durationBeats - 1e-5) {
-    const progress = Math.min(1, offset / durationBeats);
-    let stepBeats = 0.5;
-    if (maxDivision === 32) {
-      if (progress >= 0.75) stepBeats = 0.125;
-      else if (progress >= 0.5) stepBeats = 0.25;
-    } else if (maxDivision === 16) {
-      if (progress >= 0.5) stepBeats = 0.25;
-    }
-
-    hits.push({ offsetBeat: offset, stepBeats, progress });
-    offset = Math.round((offset + stepBeats) * 1000) / 1000;
-  }
-  return hits;
-}
-
+// --- 3. Snare Buildup ---
 function scheduleSnareBuildup(
   ctx: BaseAudioContext,
-  event: BuiltinEvent,
-  effectiveVolume: number,
-  destination: AudioNode,
+  ev: BuiltinEvent,
+  dest: AudioNode,
   secPerBeat: number,
   options: ScheduleOptions,
   sources: AudioScheduledSourceNode[],
-  buffers: ContextSynthBuffers
+  gainMul: number
 ): void {
   const { startBeat, endBeat, baseTime } = options;
-  const evEnd = event.startBeat + event.durationBeats;
-  if (evEnd <= startBeat || event.startBeat >= endBeat) return;
-
-  const maxDivision = event.params.maxDivision ?? 32;
-  const pitchRiseSemitones = event.params.pitchRiseSemitones ?? 12;
-  const hits = computeSnareRollHits(event.durationBeats, maxDivision);
-  const rangeEndTime = baseTime + (endBeat - startBeat) * secPerBeat;
-  const baseVol = Math.max(0, effectiveVolume);
-
-  hits.forEach((hit, index) => {
-    const hitBeat = event.startBeat + hit.offsetBeat;
-    if (hitBeat < startBeat - 1e-5 || hitBeat >= endBeat - 1e-5) return;
-
-    const when = baseTime + Math.max(0, hitBeat - startBeat) * secPerBeat;
-    const hitDur = Math.min(0.145, hit.stepBeats * secPerBeat * 0.94, rangeEndTime - when);
-    if (hitDur <= 0.012) return;
-
-    const p = hit.progress;
-    const pitchRatio = Math.pow(2, (pitchRiseSemitones * p) / 12);
-    const hpFreq = 160 * Math.pow(2400 / 160, p);
-    const hitGainVal = baseVol * (0.45 + 0.55 * p);
-
-    const snareHp = ctx.createBiquadFilter();
-    snareHp.type = 'highpass';
-    snareHp.frequency.value = hpFreq;
-    snareHp.Q.value = 0.8;
-
-    const hitOut = ctx.createGain();
-    hitOut.gain.value = hitGainVal;
-    snareHp.connect(hitOut);
-    hitOut.connect(destination);
-
-    const bodyOsc = ctx.createOscillator();
-    bodyOsc.type = 'sine';
-    const bodyStartHz = 215 * pitchRatio;
-    const bodyEndHz = 135 * pitchRatio;
-    bodyOsc.frequency.setValueAtTime(bodyStartHz, when);
-    bodyOsc.frequency.exponentialRampToValueAtTime(
-      Math.max(40, bodyEndHz),
-      when + Math.min(0.045, hitDur * 0.7)
-    );
-
-    const bodyDur = Math.min(0.085, hitDur);
-    const bodyGain = ctx.createGain();
-    const fade = Math.min(FADE_SEC, bodyDur * 0.25);
-    bodyGain.gain.setValueAtTime(0, when);
-    bodyGain.gain.linearRampToValueAtTime(0.75, when + fade);
-    bodyGain.gain.exponentialRampToValueAtTime(
-      0.001,
-      Math.max(when + fade + 0.002, when + bodyDur - fade)
-    );
-    bodyGain.gain.linearRampToValueAtTime(0, when + bodyDur);
-
-    bodyOsc.connect(bodyGain);
-    bodyGain.connect(snareHp);
-    bodyOsc.start(when);
-    bodyOsc.stop(when + bodyDur + 0.003);
-    sources.push(bodyOsc);
-
-    const noiseSrc = ctx.createBufferSource();
-    noiseSrc.buffer = buffers.whiteNoise;
-    noiseSrc.loop = true;
-
-    const noiseBp = ctx.createBiquadFilter();
-    noiseBp.type = 'bandpass';
-    noiseBp.frequency.value = Math.min(12000, 2600 * Math.pow(2.0, p));
-    noiseBp.Q.value = 0.85;
-
-    const noiseGain = ctx.createGain();
-    const nFade = Math.min(FADE_SEC, hitDur * 0.25);
-    noiseGain.gain.setValueAtTime(0, when);
-    noiseGain.gain.linearRampToValueAtTime(0.68, when + nFade);
-    noiseGain.gain.exponentialRampToValueAtTime(
-      0.001,
-      Math.max(when + nFade + 0.002, when + hitDur - nFade)
-    );
-    noiseGain.gain.linearRampToValueAtTime(0, when + hitDur);
-
-    noiseSrc.connect(noiseBp);
-    noiseBp.connect(noiseGain);
-    noiseGain.connect(snareHp);
-
-    const noiseOffset = (index * 0.137) % Math.max(0.5, buffers.whiteNoise.duration - 0.2);
-    noiseSrc.start(when, noiseOffset);
-    noiseSrc.stop(when + hitDur + 0.003);
-    sources.push(noiseSrc);
-  });
-}
-
-// --- 4. 裏打ちハイハット (offbeat-hat: 4音色プリセット＋Decay対応) ---
-function scheduleOffbeatHat(
-  ctx: BaseAudioContext,
-  event: BuiltinEvent,
-  effectiveVolume: number,
-  destination: AudioNode,
-  secPerBeat: number,
-  options: ScheduleOptions,
-  sources: AudioScheduledSourceNode[],
-  buffers: ContextSynthBuffers
-): void {
-  const { startBeat, endBeat, baseTime } = options;
-  const evStart = event.startBeat;
-  const evEnd = event.startBeat + event.durationBeats;
+  const evStart = ev.startBeat;
+  const evEnd = ev.startBeat + ev.durationBeats;
   if (evEnd <= startBeat || evStart >= endBeat) return;
 
-  const preset = getHatPresetById(event.params.hatPreset);
-  const decayScale = Math.max(0.4, Math.min(1.8, event.params.hatDecay ?? 1.0));
-  const targetDurSec = preset.baseDurationSec * decayScale;
+  const maxDiv = ev.params.maxDivision ?? 16;
+  const pitchRise = ev.params.pitchRiseSemitones ?? 7;
+  const vol = Math.max(0.001, ev.volume * gainMul);
 
-  const rangeEndTime = baseTime + (endBeat - startBeat) * secPerBeat;
-  const baseVol = Math.max(0, effectiveVolume);
+  // 進行度に応じて 4分 → 8分 → 16分 → (32分) に加速
+  const hitBeats: number[] = [];
+  let cursor = evStart;
+  while (cursor < evEnd - 0.001) {
+    hitBeats.push(cursor);
+    const prog = (cursor - evStart) / Math.max(0.25, ev.durationBeats);
+    let div = 4;
+    if (prog >= 0.78 && maxDiv >= 32) div = 32;
+    else if (prog >= 0.5 && maxDiv >= 16) div = 16;
+    else if (prog >= 0.25 && maxDiv >= 8) div = 8;
+    cursor += 4 / div;
+  }
 
-  const firstWholeBeat = Math.floor(evStart);
-  const lastWholeBeat = Math.ceil(evEnd);
-  let hitIdx = 0;
+  for (const beat of hitBeats) {
+    if (beat < startBeat || beat >= endBeat) continue;
+    const when = baseTime + (beat - startBeat) * secPerBeat;
+    const prog = Math.max(0, Math.min(1, (beat - evStart) / Math.max(0.25, ev.durationBeats)));
+    const amp = vol * (0.35 + 0.65 * prog);
+    const pitchFactor = Math.pow(2, (pitchRise * prog) / 12);
 
-  for (let wholeBeat = firstWholeBeat; wholeBeat <= lastWholeBeat; wholeBeat++) {
-    const hitBeat = wholeBeat + 0.5;
-    if (hitBeat < evStart - 1e-5 || hitBeat >= evEnd - 1e-5) continue;
-    if (hitBeat < startBeat - 1e-5 || hitBeat >= endBeat - 1e-5) continue;
+    // ボディ
+    const osc = ctx.createOscillator();
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(210 * pitchFactor, when);
+    osc.frequency.exponentialRampToValueAtTime(115 * pitchFactor, when + 0.075);
 
-    const when = baseTime + Math.max(0, hitBeat - startBeat) * secPerBeat;
-    const hatDur = Math.min(targetDurSec, secPerBeat * 0.48, rangeEndTime - when);
-    if (hatDur <= 0.012) continue;
+    const oscGain = ctx.createGain();
+    oscGain.gain.setValueAtTime(amp * 0.48, when);
+    oscGain.gain.exponentialRampToValueAtTime(0.0001, when + 0.085);
 
-    const hpFilter = ctx.createBiquadFilter();
-    hpFilter.type = 'highpass';
-    hpFilter.frequency.value = preset.hpHz;
-    hpFilter.Q.value = preset.hpQ;
+    osc.connect(oscGain);
+    oscGain.connect(dest);
+    osc.start(when);
+    osc.stop(when + 0.09);
+    sources.push(osc);
 
-    const metalPeak = ctx.createBiquadFilter();
-    metalPeak.type = 'peaking';
-    metalPeak.frequency.value = preset.peakHz;
-    metalPeak.Q.value = preset.peakQ;
-    metalPeak.gain.value = preset.peakGainDb;
+    // スナッピーノイズ
+    const noise = ctx.createBufferSource();
+    noise.buffer = getNoiseBuffer(ctx);
+    const hpf = ctx.createBiquadFilter();
+    hpf.type = 'highpass';
+    hpf.frequency.value = 1400 + prog * 1200;
 
-    const hatGain = ctx.createGain();
-    const fade = Math.min(FADE_SEC, hatDur * 0.2);
-    hatGain.gain.setValueAtTime(0, when);
-    hatGain.gain.linearRampToValueAtTime(baseVol * preset.outputTrim, when + fade);
-    hatGain.gain.exponentialRampToValueAtTime(
-      0.001,
-      Math.max(when + fade + 0.002, when + hatDur - fade)
-    );
-    hatGain.gain.linearRampToValueAtTime(0, when + hatDur);
+    const nGain = ctx.createGain();
+    nGain.gain.setValueAtTime(amp * 0.42, when);
+    nGain.gain.exponentialRampToValueAtTime(0.0001, when + 0.095);
 
-    hpFilter.connect(metalPeak);
-    if (preset.drive > 1.01) {
-      const shaper = ctx.createWaveShaper();
-      shaper.curve = buffers.trashyCurve;
-      shaper.oversample = '2x';
-      metalPeak.connect(shaper);
-      shaper.connect(hatGain);
-    } else {
-      metalPeak.connect(hatGain);
-    }
-    hatGain.connect(destination);
-
-    // 広帯域ノイズ
-    const noiseSrc = ctx.createBufferSource();
-    noiseSrc.buffer = buffers.whiteNoise;
-    noiseSrc.loop = true;
-    const noiseGain = ctx.createGain();
-    noiseGain.gain.value = preset.noiseLevel;
-    noiseSrc.connect(noiseGain);
-    noiseGain.connect(hpFilter);
-
-    const noiseOffset = (hitIdx * 0.193) % Math.max(0.5, buffers.whiteNoise.duration - 0.2);
-    noiseSrc.start(when, noiseOffset);
-    noiseSrc.stop(when + hatDur + 0.003);
-    sources.push(noiseSrc);
-
-    // 音色別の金属的矩形波クラスター
-    for (const freq of preset.metalFreqs) {
-      const metalOsc = ctx.createOscillator();
-      metalOsc.type = 'square';
-      metalOsc.frequency.value = freq;
-      const metalGain = ctx.createGain();
-      metalGain.gain.value = preset.metalLevel / preset.metalFreqs.length;
-      metalOsc.connect(metalGain);
-      metalGain.connect(hpFilter);
-      metalOsc.start(when);
-      metalOsc.stop(when + hatDur + 0.003);
-      sources.push(metalOsc);
-    }
-
-    hitIdx++;
+    noise.connect(hpf);
+    hpf.connect(nGain);
+    nGain.connect(dest);
+    noise.start(when, Math.random() * 2);
+    noise.stop(when + 0.1);
+    sources.push(noise);
   }
 }
 
-// --- 5. ユーフォリック系Supersawコード (supersaw-chords) ---
-const SUPERSAW_VOICES: ReadonlyArray<{ detuneCents: number; pan: number; gain: number }> = [
-  { detuneCents: -28, pan: -0.85, gain: 0.16 },
-  { detuneCents: -13, pan: -0.45, gain: 0.19 },
-  { detuneCents: 0, pan: 0.0, gain: 0.24 },
-  { detuneCents: 13, pan: 0.45, gain: 0.19 },
-  { detuneCents: 28, pan: 0.85, gain: 0.16 },
-];
-
-function scheduleSupersawChords(
+// --- 4. Offbeat Hat ---
+function scheduleOffbeatHat(
   ctx: BaseAudioContext,
-  event: BuiltinEvent,
-  effectiveVolume: number,
-  destination: AudioNode,
+  ev: BuiltinEvent,
+  dest: AudioNode,
   secPerBeat: number,
   options: ScheduleOptions,
   sources: AudioScheduledSourceNode[],
-  buffers: ContextSynthBuffers
+  gainMul: number
 ): void {
   const { startBeat, endBeat, baseTime } = options;
-  const evStart = event.startBeat;
-  const evEnd = event.startBeat + event.durationBeats;
-  if (evEnd <= startBeat || evStart >= endBeat || event.durationBeats <= 0.1) return;
+  const evStart = ev.startBeat;
+  const evEnd = ev.startBeat + ev.durationBeats;
+  if (evEnd <= startBeat || evStart >= endBeat) return;
 
-  const chords = resolveProgressionChords(
-    event.params.progressionId,
-    event.params.keyRoot ?? 53,
-    event.params.scale
-  );
-  const chordDurBeats = event.durationBeats / chords.length;
+  const preset: HatPresetType = ev.params.hatPreset ?? '909-open';
+  const decayMul = Math.max(0.4, Math.min(1.8, ev.params.hatDecay ?? 1.0));
+  const vol = Math.max(0.001, ev.volume * gainMul);
 
-  const playStartOverall = Math.max(startBeat, evStart);
-  const playEndOverall = Math.min(endBeat, evEnd);
-  const overallWhen = baseTime + (playStartOverall - startBeat) * secPerBeat;
-  const rangeEndTime = baseTime + (endBeat - startBeat) * secPerBeat;
-  const reverbTailEnd = Math.min(
-    rangeEndTime,
-    baseTime + (playEndOverall - startBeat) * secPerBeat + 1.2
-  );
+  const presetCfg: Record<
+    HatPresetType,
+    { hpf: number; peakHz: number; peakGain: number; baseDecay: number; amp: number }
+  > = {
+    '909-open': { hpf: 6800, peakHz: 10500, peakGain: 4.5, baseDecay: 0.13, amp: 0.42 },
+    'crisp-bright': { hpf: 8500, peakHz: 13000, peakGain: 6.5, baseDecay: 0.11, amp: 0.4 },
+    'trashy-fc': { hpf: 5200, peakHz: 8200, peakGain: 7.5, baseDecay: 0.16, amp: 0.46 },
+    'tight-closed': { hpf: 7800, peakHz: 11000, peakGain: 3.0, baseDecay: 0.055, amp: 0.38 },
+  };
+  const cfg = presetCfg[preset];
+  const decaySec = Math.min(secPerBeat * 0.48, cfg.baseDecay * decayMul);
 
-  const hpFilter = ctx.createBiquadFilter();
-  hpFilter.type = 'highpass';
-  hpFilter.frequency.value = 140;
-  hpFilter.Q.value = 0.7;
+  const firstOffbeat = Math.floor(evStart) + 0.5;
+  for (let b = firstOffbeat; b < evEnd - 0.001; b += 1) {
+    if (b < evStart || b < startBeat || b >= endBeat) continue;
+    const when = baseTime + (b - startBeat) * secPerBeat;
 
-  const lpFilter = ctx.createBiquadFilter();
-  lpFilter.type = 'lowpass';
-  lpFilter.frequency.value = 7200;
-  lpFilter.Q.value = 0.85;
+    const noise = ctx.createBufferSource();
+    noise.buffer = getNoiseBuffer(ctx);
 
-  const dryGain = ctx.createGain();
-  dryGain.gain.value = 0.76;
+    const hpf = ctx.createBiquadFilter();
+    hpf.type = 'highpass';
+    hpf.frequency.value = cfg.hpf;
 
-  const reverbSend = ctx.createGain();
-  reverbSend.gain.value = 0.38;
+    const peak = ctx.createBiquadFilter();
+    peak.type = 'peaking';
+    peak.frequency.value = cfg.peakHz;
+    peak.Q.value = 1.8;
+    peak.gain.value = cfg.peakGain;
 
-  const convolver = ctx.createConvolver();
-  convolver.buffer = buffers.supersawReverbIR;
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0.0001, when);
+    g.gain.linearRampToValueAtTime(vol * cfg.amp, when + 0.002);
+    g.gain.exponentialRampToValueAtTime(0.0001, when + Math.max(0.02, decaySec));
 
-  const reverbHp = ctx.createBiquadFilter();
-  reverbHp.type = 'highpass';
-  reverbHp.frequency.value = 260;
+    noise.connect(hpf);
+    hpf.connect(peak);
+    peak.connect(g);
+    g.connect(dest);
 
-  const eventOut = ctx.createGain();
-  const outVol = Math.max(0, effectiveVolume) * 0.28;
-  const endFade = Math.min(FADE_SEC, Math.max(0.002, (reverbTailEnd - overallWhen) * 0.2));
-  eventOut.gain.setValueAtTime(outVol, overallWhen);
-  if (reverbTailEnd > overallWhen + endFade) {
-    eventOut.gain.setValueAtTime(outVol, reverbTailEnd - endFade);
-    eventOut.gain.linearRampToValueAtTime(0, reverbTailEnd);
+    noise.start(when, (b * 0.37) % 3.0);
+    noise.stop(when + decaySec + 0.015);
+    sources.push(noise);
   }
+}
 
-  hpFilter.connect(lpFilter);
-  lpFilter.connect(dryGain);
-  lpFilter.connect(reverbSend);
-  reverbSend.connect(convolver);
-  convolver.connect(reverbHp);
-  dryGain.connect(eventOut);
-  reverbHp.connect(eventOut);
-  eventOut.connect(destination);
-
-  chords.forEach((chord, idx) => {
-    const cStart = evStart + idx * chordDurBeats;
-    const cEnd = cStart + chordDurBeats;
-    if (cEnd <= startBeat || cStart >= endBeat) return;
-
-    const pStart = Math.max(startBeat, cStart);
-    const pEnd = Math.min(endBeat, cEnd);
-    const playDurSec = (pEnd - pStart) * secPerBeat;
-    if (playDurSec <= 0.008) return;
-
-    const when = baseTime + (pStart - startBeat) * secPerBeat;
-    const stopAt = when + playDurSec;
-
-    const chordGain = ctx.createGain();
-    const attack = Math.max(FADE_SEC, Math.min(0.015, playDurSec * 0.25));
-    const release = Math.max(FADE_SEC, Math.min(0.022, playDurSec * 0.25));
-
-    chordGain.gain.setValueAtTime(0, when);
-    chordGain.gain.linearRampToValueAtTime(1.0, when + attack);
-    chordGain.gain.setValueAtTime(1.0, Math.max(when + attack, stopAt - release));
-    chordGain.gain.linearRampToValueAtTime(0, stopAt);
-    chordGain.connect(hpFilter);
-
-    for (const midi of chord.notes) {
-      const freq = midiToFreq(midi);
-      for (const voice of SUPERSAW_VOICES) {
-        const osc = ctx.createOscillator();
-        osc.type = 'sawtooth';
-        osc.frequency.value = freq;
-        osc.detune.value = voice.detuneCents;
-
-        const vGain = ctx.createGain();
-        vGain.gain.value = voice.gain;
-
-        const panner = ctx.createStereoPanner();
-        panner.pan.value = voice.pan;
-
-        osc.connect(vGain);
-        vGain.connect(panner);
-        panner.connect(chordGain);
-
-        osc.start(when);
-        osc.stop(stopAt + 0.004);
-        sources.push(osc);
-      }
-    }
-  });
+// --- 5. Supersaw Chords (Step C 強化版) ---
+interface ChordGateNote {
+  startBeat: number;
+  endBeat: number;
 }
 
 /**
- * builtinTrack 内の全イベントを BaseAudioContext へスケジュール（サブレーン個別音量・ミュート対応）
+ * 16分グリッドパターンからコード区間内の連続発音区間 [startBeat, endBeat] を抽出
+ */
+function extractChordGateNotes(
+  blockStartBeat: number,
+  blockEndBeat: number,
+  eventStartBeat: number,
+  pattern: ChordStepState[]
+): ChordGateNote[] {
+  const stepBeats = 0.25;
+  const notes: ChordGateNote[] = [];
+  let activeNote: ChordGateNote | null = null;
+
+  const totalSteps = Math.ceil((blockEndBeat - blockStartBeat) / stepBeats);
+  for (let i = 0; i < totalSteps; i++) {
+    const stepStart = blockStartBeat + i * stepBeats;
+    if (stepStart >= blockEndBeat - 0.0005) break;
+    const stepEnd = Math.min(blockEndBeat, stepStart + stepBeats);
+
+    const relStep = Math.floor((stepStart - eventStartBeat + 0.0005) / stepBeats);
+    const patIdx = ((relStep % 16) + 16) % 16;
+    const state = pattern[patIdx];
+
+    if (state === 1) {
+      if (activeNote) notes.push(activeNote);
+      activeNote = { startBeat: stepStart, endBeat: stepEnd };
+    } else if (state === 2) {
+      if (activeNote) {
+        activeNote.endBeat = stepEnd;
+      } else if (i === 0) {
+        // コード切替直後の1ステップ目がTIEの場合も自然に発音させる
+        activeNote = { startBeat: stepStart, endBeat: stepEnd };
+      }
+    } else {
+      if (activeNote) {
+        notes.push(activeNote);
+        activeNote = null;
+      }
+    }
+  }
+
+  if (activeNote) notes.push(activeNote);
+  return notes;
+}
+
+function scheduleSupersawChords(
+  ctx: BaseAudioContext,
+  ev: BuiltinEvent,
+  dest: AudioNode,
+  secPerBeat: number,
+  options: ScheduleOptions,
+  sources: AudioScheduledSourceNode[],
+  gainMul: number
+): void {
+  const { startBeat, endBeat, baseTime } = options;
+  const evStart = ev.startBeat;
+  const evEnd = ev.startBeat + ev.durationBeats;
+  if (evEnd <= startBeat || evStart >= endBeat) return;
+
+  const cfg = resolveChordConfig(ev.params);
+  if (cfg.chords.length === 0) return;
+
+  const attackSec = Math.max(0.002, cfg.attackMs / 1000);
+  const releaseSec = Math.max(0.015, cfg.releaseMs / 1000);
+  const rangeEndTime = baseTime + (endBeat - startBeat) * secPerBeat;
+  const eventVol = Math.max(0.001, ev.volume * gainMul);
+
+  // コードブロックごとに生成（コード切替時に前コードの余韻を自然に重ねる）
+  const blockCount = Math.ceil(ev.durationBeats / cfg.beatsPerStep);
+
+  for (let blockIdx = 0; blockIdx < blockCount; blockIdx++) {
+    const blockStartBeat = evStart + blockIdx * cfg.beatsPerStep;
+    const blockEndBeat = Math.min(evEnd, blockStartBeat + cfg.beatsPerStep);
+    if (blockStartBeat >= endBeat) break;
+
+    const releaseBeats = releaseSec / secPerBeat;
+    if (blockEndBeat + releaseBeats <= startBeat) continue;
+
+    const chord = cfg.chords[blockIdx % cfg.chords.length];
+    const midiNotes = getChordMidiNotes(cfg.keyRoot, chord);
+    const gateNotes = extractChordGateNotes(
+      blockStartBeat,
+      blockEndBeat,
+      evStart,
+      cfg.pattern
+    );
+    if (gateNotes.length === 0) continue;
+
+    // このブロックで実際に鳴る範囲を算出
+    const visibleNotes = gateNotes.filter(
+      (n) => n.endBeat + releaseBeats > startBeat && n.startBeat < endBeat
+    );
+    if (visibleNotes.length === 0) continue;
+
+    const firstStartTime = Math.max(
+      baseTime,
+      baseTime + (visibleNotes[0].startBeat - startBeat) * secPerBeat
+    );
+    const lastNoteEndTime =
+      baseTime + (visibleNotes[visibleNotes.length - 1].endBeat - startBeat) * secPerBeat;
+    const blockStopTime = Math.min(rangeEndTime, lastNoteEndTime + releaseSec + 0.02);
+    if (blockStopTime <= firstStartTime + 0.004) continue;
+
+    // ブロック共通のフィルター＆エンベロープGain
+    const hpf = ctx.createBiquadFilter();
+    hpf.type = 'highpass';
+    hpf.frequency.value = 160;
+
+    const lpf = ctx.createBiquadFilter();
+    lpf.type = 'lowpass';
+    lpf.Q.value = 0.85;
+    lpf.frequency.setValueAtTime(cfg.cutoffHz, firstStartTime);
+
+    const envGain = ctx.createGain();
+    envGain.gain.setValueAtTime(0.0001, firstStartTime);
+
+    const blockLevel =
+      (eventVol * 0.42) / Math.sqrt(Math.max(1, midiNotes.length * cfg.voices));
+
+    const outGain = ctx.createGain();
+    outGain.gain.value = blockLevel;
+
+    hpf.connect(lpf);
+    lpf.connect(envGain);
+    envGain.connect(outGain);
+    outGain.connect(dest);
+
+    // 各ゲートノートの立ち上がり(Attack)／余韻(Release)エンベロープをスケジュール
+    let cursorTime = firstStartTime;
+
+    for (let i = 0; i < visibleNotes.length; i++) {
+      const note = visibleNotes[i];
+      const nextNote = visibleNotes[i + 1];
+
+      const rawStart = baseTime + (note.startBeat - startBeat) * secPerBeat;
+      const rawEnd = baseTime + (note.endBeat - startBeat) * secPerBeat;
+
+      const tStart = Math.max(cursorTime, rawStart);
+      const tEnd = Math.min(rangeEndTime, Math.max(tStart + 0.005, rawEnd));
+
+      const maxReleaseTime = nextNote
+        ? Math.min(
+            rangeEndTime,
+            Math.max(
+              tEnd + 0.004,
+              baseTime + (nextNote.startBeat - startBeat) * secPerBeat - 0.003
+            )
+          )
+        : rangeEndTime;
+      const tReleaseEnd = Math.min(maxReleaseTime, tEnd + releaseSec);
+
+      if (rawStart < baseTime && i === 0) {
+        // 再生開始位置がノートの途中だった場合は即立ち上げ
+        envGain.gain.setValueAtTime(1.0, tStart);
+      } else {
+        const atkEnd = Math.min(tEnd, tStart + attackSec);
+        envGain.gain.setValueAtTime(0.0001, tStart);
+        if (atkEnd > tStart + 0.0005) {
+          envGain.gain.linearRampToValueAtTime(1.0, atkEnd);
+        } else {
+          envGain.gain.setValueAtTime(1.0, tStart + 0.001);
+        }
+
+        // 立ち上がり時にほんのりフィルターを輝かせる
+        const brightHz = Math.min(18000, cfg.cutoffHz * 1.25);
+        lpf.frequency.setValueAtTime(brightHz, tStart);
+        lpf.frequency.exponentialRampToValueAtTime(
+          Math.max(200, cfg.cutoffHz),
+          Math.min(tEnd, tStart + Math.max(0.03, attackSec))
+        );
+      }
+
+      if (tEnd > tStart + 0.001) {
+        envGain.gain.setValueAtTime(1.0, tEnd);
+      }
+      if (tReleaseEnd > tEnd + 0.001) {
+        envGain.gain.exponentialRampToValueAtTime(0.0001, tReleaseEnd);
+      } else {
+        envGain.gain.setValueAtTime(0.0001, tEnd + 0.001);
+      }
+
+      cursorTime = Math.max(cursorTime + 0.001, tReleaseEnd);
+    }
+
+    // Supersaw オシレーター群（レイヤー数 1〜7 + ステレオパン分散）
+    for (const midi of midiNotes) {
+      const freq = midiToFreq(midi);
+      for (let v = 0; v < cfg.voices; v++) {
+        const norm = cfg.voices === 1 ? 0 : (v / (cfg.voices - 1)) * 2 - 1; // -1 ~ +1
+        const osc = ctx.createOscillator();
+        osc.type = 'sawtooth';
+        osc.frequency.value = freq;
+        osc.detune.value = norm * cfg.detune;
+
+        if (cfg.voices > 1 && typeof ctx.createStereoPanner === 'function') {
+          const panner = ctx.createStereoPanner();
+          panner.pan.value = norm * 0.72;
+          osc.connect(panner);
+          panner.connect(hpf);
+        } else {
+          osc.connect(hpf);
+        }
+
+        osc.start(firstStartTime);
+        osc.stop(blockStopTime + 0.01);
+        sources.push(osc);
+      }
+    }
+  }
+}
+
+/**
+ * コードスロット単体の試聴（現在のレイヤー数・デチューン・Attack/Releaseを反映）
+ */
+export function previewSingleChord(
+  ctx: AudioContext,
+  chord: CustomChordStep,
+  params: BuiltinEvent['params'],
+  volume = 0.85
+): void {
+  if (ctx.state === 'suspended') {
+    void ctx.resume();
+  }
+  const cfg = resolveChordConfig(params);
+  const midiNotes = getChordMidiNotes(cfg.keyRoot, chord);
+  const now = ctx.currentTime + 0.008;
+  const attackSec = Math.max(0.002, cfg.attackMs / 1000);
+  const holdSec = Math.max(0.22, attackSec + 0.14);
+  const releaseSec = Math.max(0.03, cfg.releaseMs / 1000);
+  const stopAt = now + holdSec + releaseSec;
+
+  const hpf = ctx.createBiquadFilter();
+  hpf.type = 'highpass';
+  hpf.frequency.value = 160;
+
+  const lpf = ctx.createBiquadFilter();
+  lpf.type = 'lowpass';
+  lpf.frequency.value = cfg.cutoffHz;
+
+  const gain = ctx.createGain();
+  const peak =
+    (Math.max(0.05, volume) * 0.4) / Math.sqrt(Math.max(1, midiNotes.length * cfg.voices));
+  gain.gain.setValueAtTime(0.0001, now);
+  gain.gain.linearRampToValueAtTime(peak, now + attackSec);
+  gain.gain.setValueAtTime(peak, now + holdSec);
+  gain.gain.exponentialRampToValueAtTime(0.0001, stopAt);
+
+  hpf.connect(lpf);
+  lpf.connect(gain);
+  gain.connect(ctx.destination);
+
+  for (const midi of midiNotes) {
+    const freq = midiToFreq(midi);
+    for (let v = 0; v < cfg.voices; v++) {
+      const norm = cfg.voices === 1 ? 0 : (v / (cfg.voices - 1)) * 2 - 1;
+      const osc = ctx.createOscillator();
+      osc.type = 'sawtooth';
+      osc.frequency.value = freq;
+      osc.detune.value = norm * cfg.detune;
+
+      if (cfg.voices > 1 && typeof ctx.createStereoPanner === 'function') {
+        const panner = ctx.createStereoPanner();
+        panner.pan.value = norm * 0.72;
+        osc.connect(panner);
+        panner.connect(hpf);
+      } else {
+        osc.connect(hpf);
+      }
+
+      osc.start(now);
+      osc.stop(stopAt + 0.02);
+    }
+  }
+}
+
+/**
+ * Builtinイベント全体のスケジューリング（リアルタイム再生・WAV書き出し共通）
  */
 export function scheduleBuiltinEvents(
   ctx: BaseAudioContext,
@@ -907,75 +836,35 @@ export function scheduleBuiltinEvents(
   laneVolumes?: Partial<Record<BuiltinEventType, number>>,
   laneMuted?: Partial<Record<BuiltinEventType, boolean>>
 ): void {
-  if (events.length === 0) return;
   const secPerBeat = 60 / bpm;
-  const buffers = getContextSynthBuffers(ctx);
 
-  for (const event of events) {
-    if (laneMuted?.[event.type]) continue;
-    const laneVol = laneVolumes?.[event.type] ?? 1.0;
-    const effectiveVolume = event.volume * laneVol;
-    if (effectiveVolume <= 0.001) continue;
+  for (const ev of events) {
+    if (laneMuted?.[ev.type]) continue;
+    const gainMul = laneVolumes?.[ev.type] ?? 1.0;
+    if (gainMul <= 0.001) continue;
 
-    switch (event.type) {
+    switch (ev.type) {
       case 'riser-noise':
-        scheduleRiserNoise(
-          ctx,
-          event,
-          effectiveVolume,
-          destination,
-          secPerBeat,
-          options,
-          sources,
-          buffers
-        );
+        scheduleRiserNoise(ctx, ev, destination, secPerBeat, options, sources, gainMul);
         break;
       case 'impact':
-        scheduleImpact(
-          ctx,
-          event,
-          effectiveVolume,
-          destination,
-          secPerBeat,
-          options,
-          sources,
-          buffers
-        );
+        scheduleImpact(ctx, ev, destination, secPerBeat, options, sources, gainMul);
         break;
       case 'snare-buildup':
-        scheduleSnareBuildup(
-          ctx,
-          event,
-          effectiveVolume,
-          destination,
-          secPerBeat,
-          options,
-          sources,
-          buffers
-        );
+        scheduleSnareBuildup(ctx, ev, destination, secPerBeat, options, sources, gainMul);
         break;
       case 'offbeat-hat':
-        scheduleOffbeatHat(
-          ctx,
-          event,
-          effectiveVolume,
-          destination,
-          secPerBeat,
-          options,
-          sources,
-          buffers
-        );
+        scheduleOffbeatHat(ctx, ev, destination, secPerBeat, options, sources, gainMul);
         break;
       case 'supersaw-chords':
         scheduleSupersawChords(
           ctx,
-          event,
-          effectiveVolume,
+          ev,
           destination,
           secPerBeat,
           options,
           sources,
-          buffers
+          gainMul
         );
         break;
     }
