@@ -24,7 +24,10 @@ import type {
   VocalChopStep,
   VocalChopTrack,
   VocalSlice,
+  SectionMarker,
+  TrackMixSettings, 
 } from '../types/project';
+import { resolveTrackMix } from '../types/project';
 
 export { resolveLeadTrack };
 
@@ -105,6 +108,9 @@ export const createInitialProject = (): RemixProject => ({
   name: 'Untitled Frenchcore Remix',
   bpm: 200,
   totalBars: 64,
+  sectionMarkers: [
+    { id: 'sec-intro', bar: 0, label: 'Intro', color: '#38bdf8' },
+  ],
   loopEnabled: true,
   loopStartBeat: 0,
   loopEndBeat: 16,
@@ -184,6 +190,7 @@ export const createInitialProject = (): RemixProject => ({
     clipperDrive: 1.4,
     limiterThresholdDb: -0.5,
   },
+  trackMix: {},
 });
 
 interface ProjectStoreState {
@@ -194,6 +201,10 @@ interface ProjectStoreState {
   setLoop: (enabled: boolean, startBeat?: number, endBeat?: number) => void;
   updateMaster: (patch: Partial<MasterSettings>) => void;
   loadProject: (project: RemixProject) => void;
+  setTotalBars: (totalBars: number) => void;
+  addSectionMarker: (marker: SectionMarker) => void;
+  updateSectionMarker: (markerId: string, patch: Partial<SectionMarker>) => void;
+  removeSectionMarker: (markerId: string) => void;
   resetProject: () => void;
   // Stemトラック・クリップ操作
   updateStemTrack: (trackId: string, patch: Partial<StemTrack>) => void;
@@ -273,6 +284,8 @@ interface ProjectStoreState {
   replaceLeadNotes: (removeIds: string[], addNotes: LeadNote[]) => void;
   setLeadPitchBendAutomation: (points: LeadPitchBendPoint[]) => void;
   setLeadFilterAutomation: (points: LeadFilterPoint[]) => void;
+  updateTrackMix: (trackKey: string, patch: Partial<TrackMixSettings>) => void;
+  resetTrackMix: (trackKey: string) => void;
 }
 
 export const useProjectStore = create<ProjectStoreState>()(
@@ -288,6 +301,80 @@ export const useProjectStore = create<ProjectStoreState>()(
       setBpm: (bpm) =>
         set((state) => ({
           project: { ...state.project, bpm: Math.max(60, Math.min(300, bpm)) },
+        })),
+      
+      setTotalBars: (totalBars) =>
+        set((state) => {
+          const clampedBars = Math.max(8, Math.min(256, Math.round(totalBars)));
+          const maxBeats = clampedBars * 4;
+          const nextLoopEnd = Math.min(maxBeats, state.project.loopEndBeat);
+          const nextLoopStart = Math.min(
+            Math.max(0, nextLoopEnd - 1),
+            state.project.loopStartBeat
+          );
+          const nextMarkers = (state.project.sectionMarkers ?? []).filter(
+            (m) => m.bar < clampedBars
+          );
+          return {
+            project: {
+              ...state.project,
+              totalBars: clampedBars,
+              loopStartBeat: nextLoopStart,
+              loopEndBeat: Math.max(nextLoopStart + 1, nextLoopEnd),
+              sectionMarkers: nextMarkers,
+            },
+          };
+        }),
+
+      addSectionMarker: (marker) =>
+        set((state) => {
+          const clampedBar = Math.max(
+            0,
+            Math.min(state.project.totalBars - 1, Math.round(marker.bar))
+          );
+          const existing = state.project.sectionMarkers ?? [];
+          // 同じ小節に既にマーカーがあれば上書き
+          const filtered = existing.filter((m) => m.bar !== clampedBar);
+          return {
+            project: {
+              ...state.project,
+              sectionMarkers: [
+                ...filtered,
+                { ...marker, bar: clampedBar },
+              ].sort((a, b) => a.bar - b.bar),
+            },
+          };
+        }),
+
+      updateSectionMarker: (markerId, patch) =>
+        set((state) => {
+          const existing = state.project.sectionMarkers ?? [];
+          const next = existing
+            .map((m) => {
+              if (m.id !== markerId) return m;
+              const nextBar =
+                patch.bar !== undefined
+                  ? Math.max(0, Math.min(state.project.totalBars - 1, Math.round(patch.bar)))
+                  : m.bar;
+              return { ...m, ...patch, bar: nextBar };
+            })
+            .sort((a, b) => a.bar - b.bar);
+          return {
+            project: {
+              ...state.project,
+              sectionMarkers: next,
+            },
+          };
+        }),
+
+      removeSectionMarker: (markerId) =>
+        set((state) => ({
+          project: {
+            ...state.project,
+            sectionMarkers: (state.project.sectionMarkers ?? []).filter(
+              (m) => m.id !== markerId
+            ),
+          },
         })),
 
       setLoop: (enabled, startBeat, endBeat) =>
@@ -323,13 +410,45 @@ export const useProjectStore = create<ProjectStoreState>()(
         set({
           project: {
             ...project,
+            sectionMarkers: Array.isArray(project.sectionMarkers)
+              ? project.sectionMarkers
+              : [],
             kickTrack: {
               ...project.kickTrack,
               slots: resolveKickSlots(project.kickTrack),
             },
             oneShotTrack: resolveOneShotTrack(project.oneShotTrack),
             leadTrack: resolveLeadTrack(project.leadTrack),
+            trackMix: project.trackMix ?? {},
           },
+          
+        }),
+
+      updateTrackMix: (trackKey, patch) =>
+        set((state) => {
+          const current = resolveTrackMix(state.project.trackMix?.[trackKey]);
+          const next = resolveTrackMix({ ...current, ...patch });
+          return {
+            project: {
+              ...state.project,
+              trackMix: {
+                ...(state.project.trackMix ?? {}),
+                [trackKey]: next,
+              },
+            },
+          };
+        }),
+
+      resetTrackMix: (trackKey) =>
+        set((state) => {
+          const nextMap = { ...(state.project.trackMix ?? {}) };
+          delete nextMap[trackKey];
+          return {
+            project: {
+              ...state.project,
+              trackMix: nextMap,
+            },
+          };
         }),
 
       resetProject: () => set({ project: createInitialProject() }),

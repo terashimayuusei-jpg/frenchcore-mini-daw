@@ -28,12 +28,17 @@ import {
   saveProjectToDB,
 } from './storage/ProjectPersistence';
 import { TransportBar } from './components/TransportBar';
+import { SectionMarkerBar } from './components/SectionMarkerBar';
 import { TimelineCanvas, type SelectedClipRef } from './components/TimelineCanvas';
 import { SynthPresetPanel } from './components/SynthPresetPanel';
 import { OneShotLane } from './components/OneShotLane';
 import { VocalChopModal, VocalChopTrackBar } from './components/VocalChopModal';
 import { KickLane } from './components/KickLane';
 import { FileDropOverlay, type DropImportTarget } from './components/FileDropOverlay';
+import {
+  ChannelStripPanel,
+  type MixerTrackDescriptor,
+} from './components/ChannelStripPanel';
 import type { AudioClip, OneShotSample } from './types/project';
 
 const MIN_PPB = 16;
@@ -80,6 +85,21 @@ export default function App() {
     () => resolveKickSlots(project.kickTrack),
     [project.kickTrack]
   );
+  const mixerTracks = useMemo<MixerTrackDescriptor[]>(() => {
+  const base: MixerTrackDescriptor[] = [
+    { key: 'kick', label: 'Kick', accentColor: '#f43f5e' },
+    { key: 'lead', label: 'Lead Synth', accentColor: '#38bdf8' },
+    { key: 'builtin', label: 'Chords / FX', accentColor: '#c084fc' },
+    { key: 'vocalChop', label: 'Vocal Chop', accentColor: '#ec4899' },
+    { key: 'oneShot', label: 'One-Shot', accentColor: '#f59e0b' },
+  ];
+  const stemItems: MixerTrackDescriptor[] = project.stemTracks.map((t) => ({
+    key: t.id,
+    label: t.name,
+    accentColor: '#a855f7',
+  }));
+  return [...base, ...stemItems];
+}, [project.stemTracks]);
 
   // 1. 起動時にIndexedDBから音声ファイルとRemixProjectを復元
   useEffect(() => {
@@ -659,6 +679,14 @@ export default function App() {
           onImportJson={(e) => void handleImportJson(e)}
           onNewProject={() => void handleNewProject()}
         />
+        
+        <SectionMarkerBar
+          pixelsPerBeat={pixelsPerBeat}
+          scrollLeft={scrollLeft}
+          onScrollLeftChange={handleScrollLeftChange}
+          onZoomChange={handleZoomChange}
+          onStatusMessage={setStatusMessage}
+/>
 
         <TimelineCanvas
           pixelsPerBeat={pixelsPerBeat}
@@ -734,7 +762,7 @@ export default function App() {
         onUploadVocalSource={(e) => void handleUploadVocalChopSource(e)}
         onStatusMessage={setStatusMessage}
       />
-
+      <ChannelStripPanel tracks={mixerTracks} />
       <FileDropOverlay
         kickSlots={kickSlots}
         stemTracks={project.stemTracks}

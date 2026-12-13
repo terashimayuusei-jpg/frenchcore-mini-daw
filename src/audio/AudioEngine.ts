@@ -1,7 +1,8 @@
-import type { RemixProject, VocalSlice } from '../types/project';
+
 import { audioBufferCache } from './AudioBufferCache';
 import { scheduleProjectGraph, type ScheduledGraphHandle } from './RenderGraph';
 import { triggerVocalSlicePreview } from './VocalChopEngine';
+import type { RemixProject, TrackMixSettings, VocalSlice } from '../types/project';
 
 export interface MasterMeterLevels {
   peakL: number;
@@ -199,6 +200,15 @@ export class AudioEngine {
     }
   }
 
+  /**
+   * 再生中のトラックEQ・Panをリアルタイムに反映する
+   */
+  updateTrackMix(trackKey: string, settings: TrackMixSettings): void {
+    const strip = this.activeHandle?.channelStrips.get(trackKey);
+    if (strip) {
+      strip.applySettings(settings, false);
+    }
+  }
   private stopInternal(): void {
     if (this.loopTimerId !== null) {
       window.clearTimeout(this.loopTimerId);

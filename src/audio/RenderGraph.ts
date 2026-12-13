@@ -6,6 +6,7 @@ import { scheduleOneShotTrack } from './OneShotEngine';
 import { scheduleBuiltinEvents } from './SynthPresets';
 import { getClipStretchDescriptor } from './TimeStretch';
 import { scheduleVocalChopTrack } from './VocalChopEngine';
+import { createChannelStrip, type ChannelStripNodes } from './ChannelStrip';
 
 export interface ScheduleOptions {
   /** 再生・書き出し開始位置（拍） */
@@ -21,6 +22,8 @@ export interface ScheduleOptions {
 export interface ScheduledGraphHandle {
   sources: AudioScheduledSourceNode[];
   masterGain: GainNode;
+  /** トラックキーごとの EQ & Pan ストリップ（リアルタイム操作用） */
+  channelStrips: Map<string, ChannelStripNodes>;
   stopAll: () => void;
 }
 
@@ -196,6 +199,7 @@ export function scheduleProjectGraph(
   options: ScheduleOptions
 ): ScheduledGraphHandle {
   const sources: AudioScheduledSourceNode[] = [];
+  const channelStrips = new Map<string, ChannelStripNodes>();
   const secPerBeat = 60 / project.bpm;
   const { startBeat, endBeat, baseTime, destinationNode } = options;
 
@@ -222,6 +226,19 @@ export function scheduleProjectGraph(
   limiter.connect(masterGain);
   masterGain.connect(destinationNode ?? ctx.destination);
 
+  // 各トラック出力と masterInput の間に EQ & Pan ストリップを挟む共通ヘルパー
+  const attachTrackStrip = (
+    trackKey: string,
+    trackOutputNode: AudioNode,
+    destination: AudioNode
+  ) => {
+    const strip = createChannelStrip(ctx, project.trackMix?.[trackKey]);
+    trackOutputNode.connect(strip.input);
+    strip.output.connect(destination);
+    channelStrips.set(trackKey, strip);
+    return strip;
+  };
+
   const oneShotTrack = resolveOneShotTrack(project.oneShotTrack);
   const leadTrack = resolveLeadTrack(project.leadTrack);
 
@@ -244,7 +261,7 @@ export function scheduleProjectGraph(
         )
       : [];
 
-  // --- 2. Stemトラックのスケジュール（Phase 5: preserve-pitch ストレッチ済みバッファ対応） ---
+  // --- 2. Stemトラックのスケジュール ---
   for (const track of project.stemTracks) {
     if (!isTrackAudible(track.muted, track.solo)) continue;
 
@@ -273,7 +290,8 @@ export function scheduleProjectGraph(
     }
 
     duckingNode.connect(trackVolumeNode);
-    trackVolumeNode.connect(masterInput);
+    // ★変更：masterInput直結 → EQ/Panストリップ経由
+    attachTrackStrip(track.id, trackVolumeNode, masterInput);
 
     for (const clip of track.clips) {
       const clipEndBeat = clip.startBeat + clip.durationBeats;
@@ -298,12 +316,10 @@ export function scheduleProjectGraph(
       let bufferOffsetSec: number;
 
       if (stretchedBuffer) {
-        // ベイク済みストレッチバッファを使用（時間・ピッチ共に反映済み）
         bufferToPlay = stretchedBuffer;
         playbackRate = 1.0;
         bufferOffsetSec = clip.offsetSec / stretchDesc.rate + skippedTimelineSec;
       } else {
-        // repitch（Nightcore）またはベイク処理中のフォールバック再生
         const bpmRatio = clip.sourceBpm ? project.bpm / clip.sourceBpm : 1.0;
         const pitchRatio = Math.pow(2, clip.pitchSemitones / 12);
         bufferToPlay = origBuffer;
@@ -340,7 +356,7 @@ export function scheduleProjectGraph(
     }
   }
 
-  // --- 3. Kick専用トラック（複数WAVスロット＋ステップ別音量＋ロール対応） ---
+  // --- 3. Kick専用トラック ---
   const kickTrack = project.kickTrack;
   if (isTrackAudible(kickTrack.muted, kickTrack.solo)) {
     const resolvedSlots = resolveKickSlots(kickTrack);
@@ -354,7 +370,8 @@ export function scheduleProjectGraph(
     if (hasAnyKickBuffer) {
       const kickBus = ctx.createGain();
       kickBus.gain.value = kickTrack.volume;
-      kickBus.connect(masterInput);
+      // ★変更：masterInput直結 → EQ/Panストリップ経由
+      attachTrackStrip('kick', kickBus, masterInput);
 
       const sortedSteps = [...kickTrack.steps]
         .filter((s) => s.beat >= startBeat && s.beat < endBeat)
@@ -418,7 +435,7 @@ export function scheduleProjectGraph(
     }
   }
 
-  // --- 4. Builtin Synth / FX トラック（サブレーン別音量＆ミュート対応） ---
+  // --- 4. Builtin Synth / FX トラック ---
   const builtinTrack = project.builtinTrack;
   if (
     isTrackAudible(builtinTrack.muted, false) &&
@@ -438,7 +455,8 @@ export function scheduleProjectGraph(
     );
 
     builtinDuckingNode.connect(builtinVolumeNode);
-    builtinVolumeNode.connect(masterInput);
+    // ★変更：masterInput直結 → EQ/Panストリップ経由
+    attachTrackStrip('builtin', builtinVolumeNode, masterInput);
 
     scheduleBuiltinEvents(
       ctx,
@@ -473,7 +491,8 @@ export function scheduleProjectGraph(
     );
 
     vocalDuckingNode.connect(vocalVolumeNode);
-    vocalVolumeNode.connect(masterInput);
+    // ★変更：masterInput直結 → EQ/Panストリップ経由
+    attachTrackStrip('vocalChop', vocalVolumeNode, masterInput);
 
     scheduleVocalChopTrack(
       ctx,
@@ -486,7 +505,7 @@ export function scheduleProjectGraph(
     );
   }
 
-  // --- 6. One-Shot サンプラートラック（Step B） ---
+  // --- 6. One-Shot サンプラートラック ---
   if (
     isTrackAudible(oneShotTrack.muted, oneShotTrack.solo) &&
     oneShotTrack.events.length > 0
@@ -505,7 +524,8 @@ export function scheduleProjectGraph(
     );
 
     oneShotDuckingNode.connect(oneShotVolumeNode);
-    oneShotVolumeNode.connect(masterInput);
+    // ★変更：masterInput直結 → EQ/Panストリップ経由
+    attachTrackStrip('oneShot', oneShotVolumeNode, masterInput);
 
     scheduleOneShotTrack(
       ctx,
@@ -517,6 +537,7 @@ export function scheduleProjectGraph(
       sources
     );
   }
+
   // --- 7. Lead Synth トラック ---
   if (
     isTrackAudible(leadTrack.muted, leadTrack.solo) &&
@@ -536,7 +557,8 @@ export function scheduleProjectGraph(
     );
 
     leadDuckingNode.connect(leadVolumeNode);
-    leadVolumeNode.connect(masterInput);
+    // ★変更：masterInput直結 → EQ/Panストリップ経由
+    attachTrackStrip('lead', leadVolumeNode, masterInput);
 
     scheduleLeadTrack(
       ctx,
@@ -548,9 +570,12 @@ export function scheduleProjectGraph(
     );
   }
 
+  // （Step 3 の Bass Synth を組み込むときは、この直下にブロックを追加します）
+
   return {
     sources,
     masterGain,
+    channelStrips,
     stopAll: () => {
       for (const src of sources) {
         try {
@@ -560,6 +585,14 @@ export function scheduleProjectGraph(
           // 既に停止済みのソースは無視
         }
       }
+      for (const strip of channelStrips.values()) {
+        try {
+          strip.dispose();
+        } catch {
+          // 既に切断済みのノードは無視
+        }
+      }
+      channelStrips.clear();
       masterGain.disconnect();
     },
   };

@@ -172,6 +172,7 @@ export interface RemixProject {
   name: string;
   bpm: number; // デフォルト 200
   totalBars: number; // デフォルト 64 (256拍)
+  sectionMarkers?: SectionMarker[]; // ← 追加
   loopEnabled: boolean;
   loopStartBeat: number;
   loopEndBeat: number;
@@ -189,6 +190,7 @@ export interface RemixProject {
   oneShotTrack?: OneShotTrack;
   leadTrack?: LeadTrack;
   master: MasterSettings;
+  trackMix?: Record<string, TrackMixSettings>;
 }
 // --- Lead Synth 型定義（ファイル内の適当な場所に追加） ---
 export type LeadWaveform = 'sawtooth' | 'square' | 'triangle';
@@ -255,7 +257,12 @@ export interface LeadFilterPoint {
   beat: number;
   cutoffHz: number; // 200 ~ 18000
 }
-
+export interface SectionMarker {
+  id: string;
+  bar: number; // 0始まりの小節番号（0 = 1小節目）
+  label: string; // 例: "Intro", "Break", "Build", "Drop 1"
+  color: string;
+}
 export interface LeadTrack {
   volume: number; // 0 ~ 1.5
   muted: boolean;
@@ -269,4 +276,37 @@ export interface LeadTrack {
   pitchBendAutomation?: LeadPitchBendPoint[];
   filterAutomationEnabled?: boolean;
   filterAutomation?: LeadFilterPoint[];
+}
+
+export interface TrackMixSettings {
+  /** 20以下は完全バイパス（OFF）、21〜500Hzでハイパス有効 */
+  lowCutHz: number;
+  /** Low Shelf (120Hz): -12 〜 +12 dB */
+  lowGainDb: number;
+  /** High Shelf (8kHz): -12 〜 +12 dB */
+  highGainDb: number;
+  /** Stereo Pan: -1.0 (L) 〜 0.0 (C) 〜 +1.0 (R) */
+  pan: number;
+  /** true のとき EQ のみバイパス（Panは維持） */
+  eqBypass: boolean;
+}
+
+export const DEFAULT_TRACK_MIX: TrackMixSettings = {
+  lowCutHz: 20,
+  lowGainDb: 0,
+  highGainDb: 0,
+  pan: 0,
+  eqBypass: false,
+};
+
+export function resolveTrackMix(
+  partial?: Partial<TrackMixSettings>
+): TrackMixSettings {
+  return {
+    lowCutHz: Math.max(20, Math.min(500, partial?.lowCutHz ?? DEFAULT_TRACK_MIX.lowCutHz)),
+    lowGainDb: Math.max(-12, Math.min(12, partial?.lowGainDb ?? DEFAULT_TRACK_MIX.lowGainDb)),
+    highGainDb: Math.max(-12, Math.min(12, partial?.highGainDb ?? DEFAULT_TRACK_MIX.highGainDb)),
+    pan: Math.max(-1, Math.min(1, partial?.pan ?? DEFAULT_TRACK_MIX.pan)),
+    eqBypass: Boolean(partial?.eqBypass ?? DEFAULT_TRACK_MIX.eqBypass),
+  };
 }
