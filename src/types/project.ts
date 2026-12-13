@@ -6,6 +6,52 @@ export type ChordQuality = 'maj' | 'min' | 'sus4' | 'sus2' | 'maj7' | 'min7' | '
 
 /** 16分リズムグリッドの各ステップ状態: 0=休符, 1=発音(HIT), 2=伸ばし(TIE) */
 export type ChordStepState = 0 | 1 | 2;
+export type BassMode = 'reese' | 'sub' | 'offbeat';
+export type BassDuckingMode = 'kick' | '4on4';
+
+export interface BassSynthParams {
+  presetId: string;
+  mode: BassMode;
+  // オシレーター & モノ互換低域レイヤー
+  unisonVoices: 1 | 2 | 4;
+  detuneCents: number; // 0 ~ 50 (Reese のうねり量)
+  stereoWidth: number; // 0 ~ 0.8 (中低域のみ展開、超低域は常にモノ)
+  subSineMix: number; // 0 ~ 1 (位相安定用の純サイン波Sub)
+  // フィルター & うねりLFO
+  cutoffHz: number; // 80 ~ 4000
+  resonance: number; // 0.5 ~ 12
+  filterEnvAmount: number; // 0 ~ 4500 (Offbeatのパンチ感)
+  filterEnvDecayMs: number; // 20 ~ 600
+  lfoRateHz: number; // 0.1 ~ 6.0 (Reeseの揺れ速度)
+  lfoDepthHz: number; // 0 ~ 1400
+  // エンベロープ & グライド
+  attackMs: number; // 1 ~ 120
+  decayMs: number; // 30 ~ 800
+  sustain: number; // 0 ~ 1
+  releaseMs: number; // 15 ~ 500
+  glideMs: number; // 0 ~ 250 (ポルタメント)
+  // 倍音サチュレーション
+  driveAmount: number; // 0 ~ 1 (小型スピーカーでも聴こえる倍音付加)
+}
+
+export interface BassNote {
+  id: string;
+  midi: number; // 24 (C1) ~ 60 (C4)
+  startBeat: number;
+  durationBeats: number;
+  velocity: number; // 0.1 ~ 1.0
+  slide?: boolean;
+}
+
+export interface BassTrack {
+  volume: number; // 0 ~ 1.5
+  muted: boolean;
+  solo: boolean;
+  duckingAmount: number; // 0 ~ 1
+  duckingMode: BassDuckingMode; // 'kick' = キック時のみ / '4on4' = 毎拍ダッキング
+  params: BassSynthParams;
+  notes: BassNote[];
+}
 
 export interface CustomChordStep {
   /** キーのルートからの半音オフセット (0 ~ 11) */
@@ -191,6 +237,7 @@ export interface RemixProject {
   leadTrack?: LeadTrack;
   master: MasterSettings;
   trackMix?: Record<string, TrackMixSettings>;
+  bassTrack?: BassTrack;
 }
 // --- Lead Synth 型定義（ファイル内の適当な場所に追加） ---
 export type LeadWaveform = 'sawtooth' | 'square' | 'triangle';

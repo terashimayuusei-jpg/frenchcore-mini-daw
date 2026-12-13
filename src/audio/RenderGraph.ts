@@ -1,5 +1,6 @@
 import type { AutomationPoint, RemixProject, StemTrack } from '../types/project';
 import { resolveLeadTrack, scheduleLeadTrack } from './LeadSynthEngine';
+import { resolveBassTrack, scheduleBassTrack } from './BassSynthEngine';
 import { resolveKickSlots, resolveOneShotTrack } from '../store/useProjectStore';
 import type { AudioBufferCache } from './AudioBufferCache';
 import { scheduleOneShotTrack } from './OneShotEngine';
@@ -241,24 +242,25 @@ export function scheduleProjectGraph(
 
   const oneShotTrack = resolveOneShotTrack(project.oneShotTrack);
   const leadTrack = resolveLeadTrack(project.leadTrack);
+  const bassTrack = resolveBassTrack(project.bassTrack); // ★Step 3 追加
 
   const anySolo =
     project.kickTrack.solo ||
     project.stemTracks.some((t) => t.solo) ||
     project.vocalChopTrack.solo ||
     oneShotTrack.solo ||
-    leadTrack.solo;
+    leadTrack.solo ||
+    bassTrack.solo; // ★Step 3 追加
 
   const isTrackAudible = (muted: boolean, solo: boolean) => {
     if (anySolo) return solo;
     return !muted;
   };
 
+  const activeKickSteps = !project.kickTrack.muted ? project.kickTrack.steps : [];
   const activeKickBeats =
-    !project.kickTrack.muted && project.kickTrack.steps.length > 0
-      ? Array.from(new Set(project.kickTrack.steps.map((s) => s.beat))).sort(
-          (a, b) => a - b
-        )
+    activeKickSteps.length > 0
+      ? Array.from(new Set(activeKickSteps.map((s) => s.beat))).sort((a, b) => a - b)
       : [];
 
   // --- 2. Stemトラックのスケジュール ---
@@ -290,7 +292,6 @@ export function scheduleProjectGraph(
     }
 
     duckingNode.connect(trackVolumeNode);
-    // ★変更：masterInput直結 → EQ/Panストリップ経由
     attachTrackStrip(track.id, trackVolumeNode, masterInput);
 
     for (const clip of track.clips) {
@@ -370,7 +371,6 @@ export function scheduleProjectGraph(
     if (hasAnyKickBuffer) {
       const kickBus = ctx.createGain();
       kickBus.gain.value = kickTrack.volume;
-      // ★変更：masterInput直結 → EQ/Panストリップ経由
       attachTrackStrip('kick', kickBus, masterInput);
 
       const sortedSteps = [...kickTrack.steps]
@@ -455,7 +455,6 @@ export function scheduleProjectGraph(
     );
 
     builtinDuckingNode.connect(builtinVolumeNode);
-    // ★変更：masterInput直結 → EQ/Panストリップ経由
     attachTrackStrip('builtin', builtinVolumeNode, masterInput);
 
     scheduleBuiltinEvents(
@@ -491,7 +490,6 @@ export function scheduleProjectGraph(
     );
 
     vocalDuckingNode.connect(vocalVolumeNode);
-    // ★変更：masterInput直結 → EQ/Panストリップ経由
     attachTrackStrip('vocalChop', vocalVolumeNode, masterInput);
 
     scheduleVocalChopTrack(
@@ -524,7 +522,6 @@ export function scheduleProjectGraph(
     );
 
     oneShotDuckingNode.connect(oneShotVolumeNode);
-    // ★変更：masterInput直結 → EQ/Panストリップ経由
     attachTrackStrip('oneShot', oneShotVolumeNode, masterInput);
 
     scheduleOneShotTrack(
@@ -557,7 +554,6 @@ export function scheduleProjectGraph(
     );
 
     leadDuckingNode.connect(leadVolumeNode);
-    // ★変更：masterInput直結 → EQ/Panストリップ経由
     attachTrackStrip('lead', leadVolumeNode, masterInput);
 
     scheduleLeadTrack(
@@ -570,7 +566,25 @@ export function scheduleProjectGraph(
     );
   }
 
-  // （Step 3 の Bass Synth を組み込むときは、この直下にブロックを追加します）
+  // --- 8. Bass Synth トラック（★Step 3 追加） ---
+  if (
+    isTrackAudible(bassTrack.muted, bassTrack.solo) &&
+    bassTrack.notes.length > 0
+  ) {
+    const bassVolumeNode = ctx.createGain();
+    bassVolumeNode.gain.value = bassTrack.volume;
+    attachTrackStrip('bass', bassVolumeNode, masterInput);
+
+    scheduleBassTrack(
+      ctx,
+      bassTrack,
+      bassVolumeNode,
+      project.bpm,
+      options,
+      sources,
+      activeKickSteps
+    );
+  }
 
   return {
     sources,

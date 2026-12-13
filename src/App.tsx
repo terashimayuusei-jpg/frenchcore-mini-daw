@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 // import に追加
 import { LeadSynthPanel } from './components/LeadSynthPanel';
+import { BassSynthPanel } from './components/BassSynthPanel';
 import {
   ONE_SHOT_COLOR_PALETTE,
   resolveKickSlots,
@@ -88,6 +89,7 @@ export default function App() {
   const mixerTracks = useMemo<MixerTrackDescriptor[]>(() => {
   const base: MixerTrackDescriptor[] = [
     { key: 'kick', label: 'Kick', accentColor: '#f43f5e' },
+    { key: 'bass', label: 'Bass Synth', accentColor: '#10b981' },
     { key: 'lead', label: 'Lead Synth', accentColor: '#38bdf8' },
     { key: 'builtin', label: 'Chords / FX', accentColor: '#c084fc' },
     { key: 'vocalChop', label: 'Vocal Chop', accentColor: '#ec4899' },
@@ -739,6 +741,13 @@ export default function App() {
           onZoomChange={handleZoomChange}
           onStatusMessage={setStatusMessage}
         />
+        <BassSynthPanel
+  pixelsPerBeat={pixelsPerBeat}
+  scrollLeft={scrollLeft}
+  onScrollLeftChange={handleScrollLeftChange}
+  onZoomChange={handleZoomChange}
+  onStatusMessage={setStatusMessage}
+/>
         <KickLane
           pixelsPerBeat={pixelsPerBeat}
           scrollLeft={scrollLeft}

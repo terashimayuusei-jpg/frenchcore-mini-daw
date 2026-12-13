@@ -2,9 +2,13 @@ import { create } from 'zustand';
 import { temporal } from 'zundo';
 import { createDefaultLeadTrack, resolveLeadTrack } from '../audio/LeadSynthEngine';
 import { getClipSourceSpeed } from '../audio/TimeStretch';
+import { createDefaultBassTrack, resolveBassTrack } from '../audio/BassSynthEngine';
 import type {
   AudioClip,
   AutomationPoint,
+  BassNote,
+  BassSynthParams,
+  BassTrack,
   BuiltinEvent,
   BuiltinEventType,
   KickSlot,
@@ -25,11 +29,11 @@ import type {
   VocalChopTrack,
   VocalSlice,
   SectionMarker,
-  TrackMixSettings, 
+  TrackMixSettings,
 } from '../types/project';
 import { resolveTrackMix } from '../types/project';
 
-export { resolveLeadTrack };
+export { resolveLeadTrack, resolveBassTrack };
 
 export const DEFAULT_KICK_SLOTS: readonly KickSlot[] = [
   { id: 'A', label: 'Kick A', color: '#f59e0b', fileId: null, gain: 1.0 },
@@ -185,6 +189,7 @@ export const createInitialProject = (): RemixProject => ({
   },
   oneShotTrack: createInitialOneShotTrack(),
   leadTrack: createDefaultLeadTrack(),
+  bassTrack: createDefaultBassTrack(),
   master: {
     volume: 1.0,
     clipperDrive: 1.4,
@@ -284,6 +289,16 @@ interface ProjectStoreState {
   replaceLeadNotes: (removeIds: string[], addNotes: LeadNote[]) => void;
   setLeadPitchBendAutomation: (points: LeadPitchBendPoint[]) => void;
   setLeadFilterAutomation: (points: LeadFilterPoint[]) => void;
+  // Bass Synth トラック操作
+  updateBassTrack: (patch: Partial<Omit<BassTrack, 'params' | 'notes'>>) => void;
+  updateBassParams: (patch: Partial<BassSynthParams>) => void;
+  applyBassPreset: (params: BassSynthParams) => void;
+  addBassNote: (note: BassNote) => void;
+  addBassNotes: (notes: BassNote[]) => void;
+  updateBassNote: (noteId: string, patch: Partial<BassNote>) => void;
+  removeBassNote: (noteId: string) => void;
+  clearBassNotes: () => void;
+  // トラック別 EQ & Pan ミックス操作
   updateTrackMix: (trackKey: string, patch: Partial<TrackMixSettings>) => void;
   resetTrackMix: (trackKey: string) => void;
 }
@@ -302,7 +317,7 @@ export const useProjectStore = create<ProjectStoreState>()(
         set((state) => ({
           project: { ...state.project, bpm: Math.max(60, Math.min(300, bpm)) },
         })),
-      
+
       setTotalBars: (totalBars) =>
         set((state) => {
           const clampedBars = Math.max(8, Math.min(256, Math.round(totalBars)));
@@ -333,7 +348,6 @@ export const useProjectStore = create<ProjectStoreState>()(
             Math.min(state.project.totalBars - 1, Math.round(marker.bar))
           );
           const existing = state.project.sectionMarkers ?? [];
-          // 同じ小節に既にマーカーがあれば上書き
           const filtered = existing.filter((m) => m.bar !== clampedBar);
           return {
             project: {
@@ -419,9 +433,9 @@ export const useProjectStore = create<ProjectStoreState>()(
             },
             oneShotTrack: resolveOneShotTrack(project.oneShotTrack),
             leadTrack: resolveLeadTrack(project.leadTrack),
+            bassTrack: resolveBassTrack(project.bassTrack),
             trackMix: project.trackMix ?? {},
           },
-          
         }),
 
       updateTrackMix: (trackKey, patch) =>
@@ -1540,6 +1554,7 @@ export const useProjectStore = create<ProjectStoreState>()(
             },
           };
         }),
+
       addLeadNotes: (notes) =>
         set((state) => {
           if (notes.length === 0) return state;
@@ -1705,6 +1720,187 @@ export const useProjectStore = create<ProjectStoreState>()(
               leadTrack: {
                 ...curr,
                 filterAutomation: normalized,
+              },
+            },
+          };
+        }),
+
+      // --- Bass Synth トラック操作 ---
+      updateBassTrack: (patch) =>
+        set((state) => {
+          const curr = resolveBassTrack(state.project.bassTrack);
+          return {
+            project: {
+              ...state.project,
+              bassTrack: {
+                ...curr,
+                ...patch,
+                volume: Math.max(0, Math.min(1.5, patch.volume ?? curr.volume)),
+                duckingAmount: Math.max(
+                  0,
+                  Math.min(1, patch.duckingAmount ?? curr.duckingAmount)
+                ),
+              },
+            },
+          };
+        }),
+
+      updateBassParams: (patch) =>
+        set((state) => {
+          const curr = resolveBassTrack(state.project.bassTrack);
+          return {
+            project: {
+              ...state.project,
+              bassTrack: {
+                ...curr,
+                params: { ...curr.params, ...patch },
+              },
+            },
+          };
+        }),
+
+      applyBassPreset: (params) =>
+        set((state) => {
+          const curr = resolveBassTrack(state.project.bassTrack);
+          return {
+            project: {
+              ...state.project,
+              bassTrack: {
+                ...curr,
+                params: { ...params },
+              },
+            },
+          };
+        }),
+
+      addBassNote: (note) =>
+        set((state) => {
+          const curr = resolveBassTrack(state.project.bassTrack);
+          const maxBeats = state.project.totalBars * 4;
+          const clampedStart = Math.max(
+            0,
+            Math.min(maxBeats - 0.125, roundBeat3(note.startBeat))
+          );
+          const clampedDur = Math.max(
+            0.0625,
+            Math.min(maxBeats - clampedStart, roundBeat3(note.durationBeats))
+          );
+          const normalized: BassNote = {
+            ...note,
+            midi: Math.max(24, Math.min(60, Math.round(note.midi))),
+            startBeat: clampedStart,
+            durationBeats: clampedDur,
+            velocity: Math.max(0.1, Math.min(1.0, note.velocity)),
+          };
+          return {
+            project: {
+              ...state.project,
+              bassTrack: {
+                ...curr,
+                notes: [...curr.notes, normalized].sort(
+                  (a, b) => a.startBeat - b.startBeat || a.midi - b.midi
+                ),
+              },
+            },
+          };
+        }),
+
+      addBassNotes: (notes) =>
+        set((state) => {
+          if (notes.length === 0) return state;
+          const curr = resolveBassTrack(state.project.bassTrack);
+          const maxBeats = state.project.totalBars * 4;
+          const normalized = notes.map((note) => {
+            const clampedStart = Math.max(
+              0,
+              Math.min(maxBeats - 0.125, roundBeat3(note.startBeat))
+            );
+            const clampedDur = Math.max(
+              0.0625,
+              Math.min(maxBeats - clampedStart, roundBeat3(note.durationBeats))
+            );
+            return {
+              ...note,
+              midi: Math.max(24, Math.min(60, Math.round(note.midi))),
+              startBeat: clampedStart,
+              durationBeats: clampedDur,
+              velocity: Math.max(0.1, Math.min(1.0, note.velocity)),
+            };
+          });
+          return {
+            project: {
+              ...state.project,
+              bassTrack: {
+                ...curr,
+                notes: [...curr.notes, ...normalized].sort(
+                  (a, b) => a.startBeat - b.startBeat || a.midi - b.midi
+                ),
+              },
+            },
+          };
+        }),
+
+      updateBassNote: (noteId, patch) =>
+        set((state) => {
+          const curr = resolveBassTrack(state.project.bassTrack);
+          const maxBeats = state.project.totalBars * 4;
+          return {
+            project: {
+              ...state.project,
+              bassTrack: {
+                ...curr,
+                notes: curr.notes
+                  .map((n) => {
+                    if (n.id !== noteId) return n;
+                    const nextStart = Math.max(
+                      0,
+                      Math.min(maxBeats - 0.125, roundBeat3(patch.startBeat ?? n.startBeat))
+                    );
+                    const nextDur = Math.max(
+                      0.0625,
+                      Math.min(
+                        maxBeats - nextStart,
+                        roundBeat3(patch.durationBeats ?? n.durationBeats)
+                      )
+                    );
+                    return {
+                      ...n,
+                      ...patch,
+                      midi: Math.max(24, Math.min(60, Math.round(patch.midi ?? n.midi))),
+                      startBeat: nextStart,
+                      durationBeats: nextDur,
+                      velocity: Math.max(0.1, Math.min(1.0, patch.velocity ?? n.velocity)),
+                    };
+                  })
+                  .sort((a, b) => a.startBeat - b.startBeat || a.midi - b.midi),
+              },
+            },
+          };
+        }),
+
+      removeBassNote: (noteId) =>
+        set((state) => {
+          const curr = resolveBassTrack(state.project.bassTrack);
+          return {
+            project: {
+              ...state.project,
+              bassTrack: {
+                ...curr,
+                notes: curr.notes.filter((n) => n.id !== noteId),
+              },
+            },
+          };
+        }),
+
+      clearBassNotes: () =>
+        set((state) => {
+          const curr = resolveBassTrack(state.project.bassTrack);
+          return {
+            project: {
+              ...state.project,
+              bassTrack: {
+                ...curr,
+                notes: [],
               },
             },
           };
