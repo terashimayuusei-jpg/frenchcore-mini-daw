@@ -1,6 +1,7 @@
 export type StretchMode = 'repitch' | 'preserve-pitch';
 export type FilterType = 'highpass' | 'lowpass';
 export type HatPresetType = '909-open' | 'crisp-bright' | 'trashy-fc' | 'tight-closed';
+export type NoiseMode = 'riser' | 'steady' | 'downlifter';
 
 export type ChordQuality = 'maj' | 'min' | 'sus4' | 'sus2' | 'maj7' | 'min7' | '5';
 
@@ -8,6 +9,10 @@ export type ChordQuality = 'maj' | 'min' | 'sus4' | 'sus2' | 'maj7' | 'min7' | '
 export type ChordStepState = 0 | 1 | 2;
 export type BassMode = 'reese' | 'sub' | 'offbeat';
 export type BassDuckingMode = 'kick' | '4on4';
+export type SnareMode = 'buildup' | 'backbeat' | 'offbeat' | 'quarter';
+export type SnarePresetType = '909-snare' | 'tight-edm' | 'clap-snare' | 'hard-fc';
+export type SidechainMode = 'kick' | '4on4';
+export type SidechainCurve = 'linear' | 'smooth' | 'punch';
 
 export interface BassSynthParams {
   presetId: string;
@@ -89,6 +94,8 @@ export interface StemTrack {
   solo: boolean;
   duckingAmount: number; // 拍同期サイドチェインの深さ (0 ~ 1)
   duckingReleaseRatio: number; // 1拍に対する戻り長さ (0.2 ~ 0.9)
+  duckingMode?: SidechainMode;
+  duckingCurve?: SidechainCurve;
   filterType: FilterType;
   filterEnabled: boolean;
   filterAutomation: AutomationPoint[];
@@ -150,6 +157,14 @@ export interface BuiltinEvent {
     chordBeatsPerStep?: 2 | 4 | 8; // 1コードあたりの拍数
     chordPattern?: ChordStepState[]; // 16分音符×16ステップ (1小節ループ)
     customChords?: CustomChordStep[]; // カスタムコード進行 (最大8コード)
+    snareMode?: SnareMode;
+    snarePreset?: SnarePresetType;
+    snareDecay?: number; // スネア余韻倍率 (0.4 ~ 1.8)
+    snarePitchSemitones?: number; // 定常モード時の固定ピッチ (-12 ~ +12)
+    noiseMode?: NoiseMode;
+    noiseHighpassHz?: number;
+    noiseLowpassHz?: number;
+    noiseStereoWidth?: number;
   };
 }
 
@@ -175,6 +190,9 @@ export interface VocalChopTrack {
   muted: boolean;
   solo: boolean;
   duckingAmount: number;
+  duckingMode?: SidechainMode;
+  duckingReleaseRatio?: number;
+  duckingCurve?: SidechainCurve;
   reverbMix: number;
   highpassHz: number;
   slices: VocalSlice[];
@@ -203,6 +221,9 @@ export interface OneShotTrack {
   muted: boolean;
   solo: boolean;
   duckingAmount: number;
+  duckingMode?: SidechainMode;
+  duckingReleaseRatio?: number;
+  duckingCurve?: SidechainCurve;
   samples: OneShotSample[];
   events: OneShotEvent[];
 }
@@ -228,6 +249,10 @@ export interface RemixProject {
     volume: number;
     muted: boolean;
     duckingAmount: number;
+    duckingMode?: SidechainMode;
+    duckingReleaseRatio?: number;
+    duckingCurve?: SidechainCurve;
+    laneDucking?: Partial<Record<BuiltinEventType, number>>;
     laneVolumes?: Partial<Record<BuiltinEventType, number>>;
     laneMuted?: Partial<Record<BuiltinEventType, boolean>>;
     events: BuiltinEvent[];
@@ -315,6 +340,9 @@ export interface LeadTrack {
   muted: boolean;
   solo: boolean;
   duckingAmount: number; // キック連動サイドチェイン (0 ~ 1)
+  duckingMode?: SidechainMode;
+  duckingReleaseRatio?: number;
+  duckingCurve?: SidechainCurve;
   keyRoot: number; // 0(C) ~ 11(B)（ガイド表示用）
   scale: 'minor' | 'major';
   params: LeadSynthParams;

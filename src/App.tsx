@@ -41,6 +41,9 @@ import {
   type MixerTrackDescriptor,
 } from './components/ChannelStripPanel';
 import type { AudioClip, OneShotSample } from './types/project';
+import { MidiImportPanel } from './components/MidiImportPanel';
+import { TimelineScrollBar } from './components/TimelineScrollBar';
+import { AiAssistantPanel } from './components/AiAssistantPanel';
 
 const MIN_PPB = 16;
 const MAX_PPB = 160;
@@ -69,6 +72,7 @@ export default function App() {
 
   const [pixelsPerBeat, setPixelsPerBeat] = useState(44);
   const [scrollLeft, setScrollLeft] = useState(0);
+  const [autoFollow, setAutoFollow] = useState<boolean>(false);
   const [selectedClip, setSelectedClip] = useState<SelectedClipRef | null>(null);
 
   const [isVocalChopOpen, setIsVocalChopOpen] = useState(false);
@@ -689,7 +693,7 @@ export default function App() {
           onZoomChange={handleZoomChange}
           onStatusMessage={setStatusMessage}
 />
-
+        <AiAssistantPanel />
         <TimelineCanvas
           pixelsPerBeat={pixelsPerBeat}
           scrollLeft={scrollLeft}
@@ -703,6 +707,15 @@ export default function App() {
           onUploadStem={(trackId, e) => void handleUploadStem(trackId, e)}
           onStatusMessage={setStatusMessage}
         />
+
+        <TimelineScrollBar
+        totalBars={project.totalBars}
+        pixelsPerBeat={pixelsPerBeat}
+        scrollLeft={scrollLeft}
+        onScrollLeftChange={setScrollLeft}
+        autoFollow={autoFollow}
+        onAutoFollowChange={setAutoFollow}
+      />
 
         <VocalChopTrackBar
           pixelsPerBeat={pixelsPerBeat}
@@ -772,6 +785,9 @@ export default function App() {
         onStatusMessage={setStatusMessage}
       />
       <ChannelStripPanel tracks={mixerTracks} />
+      <MidiImportPanel onStatusMessage={setStatusMessage} />
+      <AiAssistantPanel />
+
       <FileDropOverlay
         kickSlots={kickSlots}
         stemTracks={project.stemTracks}

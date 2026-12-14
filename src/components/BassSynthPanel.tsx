@@ -111,6 +111,7 @@ export const BassSynthPanel: React.FC<BassSynthPanelProps> = ({
   const baseCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const playheadCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const dragRef = useRef<BassDragState | null>(null);
+  const panRef = useRef<{ startClientX: number; originScrollLeft: number } | null>(null);
 
   const maxPitchScroll = Math.max(0, TOTAL_PIANO_HEIGHT - VIEWPORT_HEIGHT);
   const clampedPitchScroll = Math.max(0, Math.min(maxPitchScroll, pitchScrollTop));

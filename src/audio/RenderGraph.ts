@@ -1,4 +1,11 @@
-import type { AutomationPoint, RemixProject, StemTrack } from '../types/project';
+import type {
+  AutomationPoint,
+  BuiltinEventType,
+  RemixProject,
+  SidechainCurve,
+  SidechainMode,
+  StemTrack,
+} from '../types/project';
 import { resolveLeadTrack, scheduleLeadTrack } from './LeadSynthEngine';
 import { resolveBassTrack, scheduleBassTrack } from './BassSynthEngine';
 import { resolveKickSlots, resolveOneShotTrack } from '../store/useProjectStore';
@@ -72,13 +79,32 @@ function createClipperCurve(drive: number): Float32Array<ArrayBuffer> {
   return curve;
 }
 
+export function getSidechainTriggerBeats(
+  kickBeats: number[],
+  mode: SidechainMode | undefined,
+  startBeat: number,
+  endBeat: number
+): number[] {
+  if (mode === '4on4') {
+    const beats: number[] = [];
+    const first = Math.max(0, Math.floor(startBeat) - 1);
+    const last = Math.ceil(endBeat);
+    for (let b = first; b < last; b += 1) {
+      beats.push(b);
+    }
+    return beats;
+  }
+  return kickBeats;
+}
+
 export function scheduleDuckingEnvelope(
   gainParam: AudioParam,
   kickBeats: number[],
   duckingAmount: number,
   releaseRatio: number,
   secPerBeat: number,
-  options: ScheduleOptions
+  options: ScheduleOptions,
+  curve: SidechainCurve = 'smooth'
 ): void {
   const { startBeat, endBeat, baseTime } = options;
   gainParam.setValueAtTime(1.0, baseTime);
@@ -91,6 +117,23 @@ export function scheduleDuckingEnvelope(
     0.02,
     secPerBeat * Math.min(0.95, Math.max(0.15, releaseRatio))
   );
+  const holdSec = curve === 'punch' ? Math.min(0.014, releaseSec * 0.22) : 0;
+  const exp = curve === 'punch' ? 1.85 : curve === 'smooth' ? 0.68 : 1.0;
+
+  const scheduleCurve = (fromTime: number, toTime: number, startFrac: number) => {
+    if (toTime <= fromTime + 0.0005) return;
+    if (curve === 'linear') {
+      gainParam.linearRampToValueAtTime(1.0, toTime);
+      return;
+    }
+    const steps = 6;
+    for (let s = 1; s <= steps; s++) {
+      const frac = startFrac + (1 - startFrac) * (s / steps);
+      const t = fromTime + (toTime - fromTime) * (s / steps);
+      const val = minGain + (1.0 - minGain) * Math.pow(frac, exp);
+      gainParam.linearRampToValueAtTime(val, t);
+    }
+  };
 
   const relevantBeats = kickBeats
     .filter((b) => b >= startBeat - 1 && b < endBeat)
@@ -109,15 +152,24 @@ export function scheduleDuckingEnvelope(
         ? Math.min(endTime, baseTime + (nextBeat - startBeat) * secPerBeat - 0.001)
         : endTime;
 
-    const releaseEnd = Math.min(hitTime + attackSec + releaseSec, maxReleaseEnd);
+    const releaseEnd = Math.min(hitTime + attackSec + holdSec + releaseSec, maxReleaseEnd);
 
     if (hitTime < baseTime) {
       if (releaseEnd > baseTime) {
-        const progress = (baseTime - (hitTime + attackSec)) / releaseSec;
-        const currentGain =
-          minGain + (1.0 - minGain) * Math.min(1, Math.max(0, progress));
-        gainParam.setValueAtTime(currentGain, baseTime);
-        gainParam.linearRampToValueAtTime(1.0, releaseEnd);
+        const holdEnd = Math.min(hitTime + attackSec + holdSec, releaseEnd);
+        if (baseTime <= holdEnd) {
+          gainParam.setValueAtTime(minGain, baseTime);
+          if (holdEnd > baseTime + 0.0005) {
+            gainParam.setValueAtTime(minGain, holdEnd);
+          }
+          scheduleCurve(Math.max(baseTime, holdEnd), releaseEnd, 0);
+        } else {
+          const totalCurveDur = Math.max(0.001, releaseEnd - holdEnd);
+          const p0 = Math.min(1, Math.max(0, (baseTime - holdEnd) / totalCurveDur));
+          const currentGain = minGain + (1.0 - minGain) * Math.pow(p0, exp);
+          gainParam.setValueAtTime(currentGain, baseTime);
+          scheduleCurve(baseTime, releaseEnd, p0);
+        }
         lastScheduledTime = releaseEnd;
       }
       continue;
@@ -127,11 +179,17 @@ export function scheduleDuckingEnvelope(
 
     const dropStart = Math.max(lastScheduledTime, hitTime - 0.001);
     const dropBottom = Math.min(hitTime + attackSec, releaseEnd);
+    const holdEnd = Math.min(dropBottom + holdSec, releaseEnd);
 
-    gainParam.setValueAtTime(1.0, dropStart);
+    if (dropStart > lastScheduledTime + 0.0005) {
+      gainParam.setValueAtTime(1.0, dropStart);
+    }
     gainParam.linearRampToValueAtTime(minGain, dropBottom);
-    if (releaseEnd > dropBottom) {
-      gainParam.linearRampToValueAtTime(1.0, releaseEnd);
+    if (holdEnd > dropBottom + 0.0005) {
+      gainParam.setValueAtTime(minGain, holdEnd);
+    }
+    if (releaseEnd > holdEnd + 0.0005) {
+      scheduleCurve(holdEnd, releaseEnd, 0);
     }
     lastScheduledTime = releaseEnd;
   }
@@ -271,13 +329,20 @@ export function scheduleProjectGraph(
     trackVolumeNode.gain.value = track.volume;
 
     const duckingNode = ctx.createGain();
+    const stemTriggerBeats = getSidechainTriggerBeats(
+      activeKickBeats,
+      track.duckingMode,
+      startBeat,
+      endBeat
+    );
     scheduleDuckingEnvelope(
       duckingNode.gain,
-      activeKickBeats,
+      stemTriggerBeats,
       track.duckingAmount,
       track.duckingReleaseRatio,
       secPerBeat,
-      options
+      options,
+      track.duckingCurve ?? 'smooth'
     );
 
     let trackInputNode: AudioNode = duckingNode;
@@ -435,7 +500,7 @@ export function scheduleProjectGraph(
     }
   }
 
-  // --- 4. Builtin Synth / FX トラック ---
+  // --- 4. Builtin Synth / FX トラック（レーン別サイドチェイン対応） ---
   const builtinTrack = project.builtinTrack;
   if (
     isTrackAudible(builtinTrack.muted, false) &&
@@ -443,29 +508,61 @@ export function scheduleProjectGraph(
   ) {
     const builtinVolumeNode = ctx.createGain();
     builtinVolumeNode.gain.value = builtinTrack.volume;
-
-    const builtinDuckingNode = ctx.createGain();
-    scheduleDuckingEnvelope(
-      builtinDuckingNode.gain,
-      activeKickBeats,
-      builtinTrack.duckingAmount,
-      0.58,
-      secPerBeat,
-      options
-    );
-
-    builtinDuckingNode.connect(builtinVolumeNode);
     attachTrackStrip('builtin', builtinVolumeNode, masterInput);
+
+    const builtinTriggerBeats = getSidechainTriggerBeats(
+      activeKickBeats,
+      builtinTrack.duckingMode,
+      startBeat,
+      endBeat
+    );
+    const builtinRelease = builtinTrack.duckingReleaseRatio ?? 0.58;
+    const builtinCurve = builtinTrack.duckingCurve ?? 'smooth';
+
+    const BUILTIN_LANE_TYPES: readonly BuiltinEventType[] = [
+      'riser-noise',
+      'impact',
+      'snare-buildup',
+      'offbeat-hat',
+      'supersaw-chords',
+    ];
+    const laneDestinations: Partial<Record<BuiltinEventType, AudioNode>> = {};
+
+    for (const laneType of BUILTIN_LANE_TYPES) {
+      const defaultDuck =
+        laneType === 'supersaw-chords' || laneType === 'riser-noise'
+          ? builtinTrack.duckingAmount
+          : 0;
+      const laneDuck = builtinTrack.laneDucking?.[laneType] ?? defaultDuck;
+
+      if (laneDuck > 0.001) {
+        const laneDuckNode = ctx.createGain();
+        scheduleDuckingEnvelope(
+          laneDuckNode.gain,
+          builtinTriggerBeats,
+          laneDuck,
+          builtinRelease,
+          secPerBeat,
+          options,
+          builtinCurve
+        );
+        laneDuckNode.connect(builtinVolumeNode);
+        laneDestinations[laneType] = laneDuckNode;
+      } else {
+        laneDestinations[laneType] = builtinVolumeNode;
+      }
+    }
 
     scheduleBuiltinEvents(
       ctx,
       builtinTrack.events,
-      builtinDuckingNode,
+      builtinVolumeNode,
       project.bpm,
       options,
       sources,
       builtinTrack.laneVolumes,
-      builtinTrack.laneMuted
+      builtinTrack.laneMuted,
+      laneDestinations
     );
   }
 
@@ -480,13 +577,21 @@ export function scheduleProjectGraph(
     vocalVolumeNode.gain.value = vocalChopTrack.volume;
 
     const vocalDuckingNode = ctx.createGain();
+    // 変更後
+    const vocalTriggerBeats = getSidechainTriggerBeats(
+      activeKickBeats,
+      vocalChopTrack.duckingMode,
+      startBeat,
+      endBeat
+    );
     scheduleDuckingEnvelope(
       vocalDuckingNode.gain,
-      activeKickBeats,
+      vocalTriggerBeats,
       vocalChopTrack.duckingAmount,
-      0.6,
+      vocalChopTrack.duckingReleaseRatio ?? 0.6,
       secPerBeat,
-      options
+      options,
+      vocalChopTrack.duckingCurve ?? 'smooth'
     );
 
     vocalDuckingNode.connect(vocalVolumeNode);
@@ -512,15 +617,22 @@ export function scheduleProjectGraph(
     oneShotVolumeNode.gain.value = oneShotTrack.volume;
 
     const oneShotDuckingNode = ctx.createGain();
+    // 変更後
+    const oneShotTriggerBeats = getSidechainTriggerBeats(
+      activeKickBeats,
+      oneShotTrack.duckingMode,
+      startBeat,
+      endBeat
+    );
     scheduleDuckingEnvelope(
       oneShotDuckingNode.gain,
-      activeKickBeats,
+      oneShotTriggerBeats,
       oneShotTrack.duckingAmount,
-      0.55,
+      oneShotTrack.duckingReleaseRatio ?? 0.55,
       secPerBeat,
-      options
+      options,
+      oneShotTrack.duckingCurve ?? 'smooth'
     );
-
     oneShotDuckingNode.connect(oneShotVolumeNode);
     attachTrackStrip('oneShot', oneShotVolumeNode, masterInput);
 
@@ -544,13 +656,21 @@ export function scheduleProjectGraph(
     leadVolumeNode.gain.value = leadTrack.volume;
 
     const leadDuckingNode = ctx.createGain();
+    // 変更後
+    const leadTriggerBeats = getSidechainTriggerBeats(
+      activeKickBeats,
+      leadTrack.duckingMode,
+      startBeat,
+      endBeat
+    );
     scheduleDuckingEnvelope(
       leadDuckingNode.gain,
-      activeKickBeats,
+      leadTriggerBeats,
       leadTrack.duckingAmount,
-      0.56,
+      leadTrack.duckingReleaseRatio ?? 0.56,
       secPerBeat,
-      options
+      options,
+      leadTrack.duckingCurve ?? 'smooth'
     );
 
     leadDuckingNode.connect(leadVolumeNode);

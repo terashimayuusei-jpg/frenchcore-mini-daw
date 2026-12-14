@@ -92,6 +92,9 @@ export function resolveOneShotTrack(track?: OneShotTrack): OneShotTrack {
     muted: Boolean(track.muted),
     solo: Boolean(track.solo),
     duckingAmount: track.duckingAmount ?? 0.25,
+    duckingMode: track.duckingMode ?? 'kick',
+    duckingReleaseRatio: track.duckingReleaseRatio ?? 0.55,
+    duckingCurve: track.duckingCurve ?? 'smooth',
     samples: Array.isArray(track.samples) ? track.samples : [],
     events: Array.isArray(track.events) ? track.events : [],
   };
@@ -166,6 +169,9 @@ export const createInitialProject = (): RemixProject => ({
     volume: 0.85,
     muted: false,
     duckingAmount: 0.7,
+    duckingMode: 'kick',
+    duckingReleaseRatio: 0.58,
+    duckingCurve: 'smooth',
     laneVolumes: {
       'riser-noise': 1.0,
       impact: 1.0,
@@ -174,6 +180,13 @@ export const createInitialProject = (): RemixProject => ({
       'supersaw-chords': 1.0,
     },
     laneMuted: {},
+    laneDucking: {
+      'riser-noise': 0.75,
+      impact: 0,
+      'snare-buildup': 0,
+      'offbeat-hat': 0,
+      'supersaw-chords': 0.8,
+    },
     events: [],
   },
   vocalChopTrack: {
@@ -247,6 +260,7 @@ interface ProjectStoreState {
   updateBuiltinTrack: (patch: Partial<RemixProject['builtinTrack']>) => void;
   setBuiltinLaneVolume: (type: BuiltinEventType, volume: number) => void;
   toggleBuiltinLaneMute: (type: BuiltinEventType) => void;
+  setBuiltinLaneDucking: (type: BuiltinEventType, amount: number) => void;
   addBuiltinEvent: (event: BuiltinEvent) => void;
   updateBuiltinEvent: (eventId: string, patch: Partial<BuiltinEvent>) => void;
   removeBuiltinEvent: (eventId: string) => void;
@@ -905,6 +919,20 @@ export const useProjectStore = create<ProjectStoreState>()(
             },
           };
         }),
+
+      setBuiltinLaneDucking: (type, amount) =>
+        set((state) => ({
+          project: {
+            ...state.project,
+            builtinTrack: {
+              ...state.project.builtinTrack,
+              laneDucking: {
+                ...(state.project.builtinTrack.laneDucking ?? {}),
+                [type]: Math.max(0, Math.min(1, amount)),
+              },
+            },
+          },
+        })),
 
       addBuiltinEvent: (event) =>
         set((state) => ({

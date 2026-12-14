@@ -5,8 +5,142 @@ import type {
   ChordStepState,
   CustomChordStep,
   HatPresetType,
+  NoiseMode,
+  SnareMode,
+  SnarePresetType,
 } from '../types/project';
 import type { ScheduleOptions } from './RenderGraph';
+
+
+export interface ResolvedNoiseParams {
+  mode: NoiseMode;
+  highpassHz: number;
+  lowpassHz: number;
+  stereoWidth: number;
+}
+
+export function resolveNoiseParams(
+  params?: BuiltinEvent['params']
+): ResolvedNoiseParams {
+  const rawMode = params?.noiseMode;
+  const mode: NoiseMode =
+    rawMode === 'steady' || rawMode === 'downlifter' ? rawMode : 'riser';
+
+  const highpassHz = Math.max(
+    200,
+    Math.min(12000, params?.noiseHighpassHz ?? 3600)
+  );
+  const lowpassHz = Math.max(
+    highpassHz + 400,
+    Math.min(20000, params?.noiseLowpassHz ?? 16500)
+  );
+  const stereoWidth = Math.max(
+    0,
+    Math.min(1, params?.noiseStereoWidth ?? 0.75)
+  );
+
+  return { mode, highpassHz, lowpassHz, stereoWidth };
+}
+
+function scheduleNoiseModeEvent(
+  ctx: BaseAudioContext,
+  destination: AudioNode,
+  when: number,
+  durationSec: number,
+  volume: number,
+  cfg: ResolvedNoiseParams,
+  progressStart: number,
+  progressEnd: number,
+  totalDurSec: number,
+  sources: AudioScheduledSourceNode[]
+): void {
+  if (durationSec <= 0.01) return;
+
+  // 最大4秒のステレオノイズを生成してループ再生（長尺ドロップノイズでも軽量）
+  const sampleRate = ctx.sampleRate;
+  const loopSec = Math.min(4, Math.max(0.5, durationSec + 0.05));
+  const frameCount = Math.max(128, Math.ceil(loopSec * sampleRate));
+  const buffer = ctx.createBuffer(2, frameCount, sampleRate);
+  const chL = buffer.getChannelData(0);
+  const chR = buffer.getChannelData(1);
+  const sideMix = cfg.stereoWidth;
+
+  for (let i = 0; i < frameCount; i++) {
+    const mono = Math.random() * 2 - 1;
+    const diff = Math.random() * 2 - 1;
+    chL[i] = mono * (1 - sideMix * 0.5) + diff * (sideMix * 0.5);
+    chR[i] = mono * (1 - sideMix * 0.5) - diff * (sideMix * 0.5);
+  }
+
+  const src = ctx.createBufferSource();
+  src.buffer = buffer;
+  src.loop = true;
+
+  const hpf = ctx.createBiquadFilter();
+  hpf.type = 'highpass';
+  hpf.Q.value = 0.707;
+
+  const lpf = ctx.createBiquadFilter();
+  lpf.type = 'lowpass';
+  lpf.Q.value = 0.707;
+
+  const gain = ctx.createGain();
+  const baseLevel = Math.max(0.001, volume * 0.24);
+  const fadeSec = Math.min(0.015, durationSec * 0.2);
+
+  if (cfg.mode === 'steady') {
+    // 音量フラット・帯域固定の定常ホワイトノイズ（トラック側のダッキングでEDM風に揺れる）
+    hpf.frequency.setValueAtTime(cfg.highpassHz, when);
+    lpf.frequency.setValueAtTime(cfg.lowpassHz, when);
+
+    const fadeIn = progressStart > 0 ? Math.min(0.005, fadeSec) : fadeSec;
+    gain.gain.setValueAtTime(0.0001, when);
+    gain.gain.linearRampToValueAtTime(baseLevel, when + fadeIn);
+    gain.gain.setValueAtTime(
+      baseLevel,
+      Math.max(when + fadeIn, when + durationSec - fadeSec)
+    );
+    gain.gain.linearRampToValueAtTime(0.0001, when + durationSec);
+  } else {
+    // Downlifter：途中再生にも対応したローパス下降＆指数減衰
+    const startHz = Math.max(300, Math.min(18000, cfg.lowpassHz));
+    const endHz = 280;
+    const freqStart = startHz * Math.pow(endHz / startHz, progressStart);
+    const freqEnd = startHz * Math.pow(endHz / startHz, progressEnd);
+
+    hpf.frequency.setValueAtTime(Math.max(300, cfg.highpassHz * 0.35), when);
+    lpf.frequency.setValueAtTime(Math.max(280, freqStart), when);
+    lpf.frequency.exponentialRampToValueAtTime(
+      Math.max(280, freqEnd),
+      when + durationSec
+    );
+
+    const peak = Math.max(0.001, baseLevel * 1.35);
+    const minAmp = 0.0001;
+    const ampStart = Math.max(minAmp, peak * Math.pow(minAmp / peak, progressStart));
+    const ampEnd = Math.max(minAmp, peak * Math.pow(minAmp / peak, progressEnd));
+
+    if (progressStart <= 0.001) {
+      const atkEnd = Math.min(when + durationSec * 0.5, when + 0.008);
+      gain.gain.setValueAtTime(minAmp, when);
+      gain.gain.linearRampToValueAtTime(peak, atkEnd);
+      gain.gain.exponentialRampToValueAtTime(ampEnd, when + durationSec);
+    } else {
+      gain.gain.setValueAtTime(ampStart, when);
+      gain.gain.exponentialRampToValueAtTime(ampEnd, when + durationSec);
+    }
+  }
+
+  src.connect(hpf);
+  hpf.connect(lpf);
+  lpf.connect(gain);
+  gain.connect(destination);
+
+  const offset = loopSec > 0.5 ? (progressStart * totalDurSec) % (loopSec * 0.85) : 0;
+  src.start(when, offset);
+  src.stop(when + durationSec + 0.01);
+  sources.push(src);
+}
 
 export const NOTE_NAMES = [
   'C',
@@ -286,6 +420,7 @@ function getNoiseBuffer(ctx: BaseAudioContext): AudioBuffer {
 }
 
 // --- 1. Riser Noise ---
+// --- 1. Riser Noise / Steady Drop Noise / Downlifter ---
 function scheduleRiserNoise(
   ctx: BaseAudioContext,
   ev: BuiltinEvent,
@@ -309,6 +444,23 @@ function scheduleRiserNoise(
   const totalDur = Math.max(0.05, ev.durationBeats * secPerBeat);
   const progressStart = Math.max(0, Math.min(1, (playStart - evStart) / ev.durationBeats));
   const progressEnd = Math.max(0, Math.min(1, (playEnd - evStart) / ev.durationBeats));
+
+  const noiseCfg = resolveNoiseParams(ev.params);
+  if (noiseCfg.mode === 'steady' || noiseCfg.mode === 'downlifter') {
+    scheduleNoiseModeEvent(
+      ctx,
+      dest,
+      when,
+      dur,
+      ev.volume * gainMul,
+      noiseCfg,
+      progressStart,
+      progressEnd,
+      totalDur,
+      sources
+    );
+    return;
+  }
 
   const src = ctx.createBufferSource();
   src.buffer = getNoiseBuffer(ctx);
@@ -402,7 +554,7 @@ function scheduleImpact(
   sources.push(noise);
 }
 
-// --- 3. Snare Buildup ---
+// --- 3. Snare (Buildup / Backbeat / Offbeat / Quarter + 音色プリセット) ---
 function scheduleSnareBuildup(
   ctx: BaseAudioContext,
   ev: BuiltinEvent,
@@ -417,62 +569,200 @@ function scheduleSnareBuildup(
   const evEnd = ev.startBeat + ev.durationBeats;
   if (evEnd <= startBeat || evStart >= endBeat) return;
 
+  const mode: SnareMode = ev.params.snareMode ?? 'buildup';
+  const preset: SnarePresetType = ev.params.snarePreset ?? '909-snare';
+  const decayMul = Math.max(0.4, Math.min(1.8, ev.params.snareDecay ?? 1.0));
+  const fixedPitchSt = Math.max(-12, Math.min(12, ev.params.snarePitchSemitones ?? 0));
   const maxDiv = ev.params.maxDivision ?? 16;
   const pitchRise = ev.params.pitchRiseSemitones ?? 7;
   const vol = Math.max(0.001, ev.volume * gainMul);
 
-  // 進行度に応じて 4分 → 8分 → 16分 → (32分) に加速
+  // モード別に発音する拍位置を計算
   const hitBeats: number[] = [];
-  let cursor = evStart;
-  while (cursor < evEnd - 0.001) {
-    hitBeats.push(cursor);
-    const prog = (cursor - evStart) / Math.max(0.25, ev.durationBeats);
-    let div = 4;
-    if (prog >= 0.78 && maxDiv >= 32) div = 32;
-    else if (prog >= 0.5 && maxDiv >= 16) div = 16;
-    else if (prog >= 0.25 && maxDiv >= 8) div = 8;
-    cursor += 4 / div;
+  if (mode === 'buildup') {
+    let cursor = evStart;
+    while (cursor < evEnd - 0.001) {
+      hitBeats.push(cursor);
+      const prog = (cursor - evStart) / Math.max(0.25, ev.durationBeats);
+      let div = 4;
+      if (prog >= 0.78 && maxDiv >= 32) div = 32;
+      else if (prog >= 0.5 && maxDiv >= 16) div = 16;
+      else if (prog >= 0.25 && maxDiv >= 8) div = 8;
+      cursor += 4 / div;
+    }
+  } else if (mode === 'offbeat') {
+    const firstOffbeat = Math.floor(evStart) + 0.5;
+    for (let b = firstOffbeat; b < evEnd - 0.001; b += 1) {
+      if (b >= evStart - 0.0001) hitBeats.push(b);
+    }
+  } else if (mode === 'backbeat') {
+    const firstBeat = Math.ceil(evStart - 0.0001);
+    for (let b = firstBeat; b < evEnd - 0.001; b += 1) {
+      const barPos = ((Math.round(b) % 4) + 4) % 4;
+      if (barPos === 1 || barPos === 3) hitBeats.push(b);
+    }
+  } else {
+    // quarter (4分打ち)
+    const firstBeat = Math.ceil(evStart - 0.0001);
+    for (let b = firstBeat; b < evEnd - 0.001; b += 1) {
+      hitBeats.push(b);
+    }
   }
+
+  const presetCfg: Record<
+    SnarePresetType,
+    {
+      oscType: OscillatorType;
+      bodyStartHz: number;
+      bodyEndHz: number;
+      bodyDecay: number;
+      bodyAmp: number;
+      bodyLpfHz?: number;
+      noiseHpf: number;
+      noisePeakHz: number;
+      noisePeakGain: number;
+      noiseDecay: number;
+      noiseAmp: number;
+      clapLayer: boolean;
+    }
+  > = {
+    '909-snare': {
+      oscType: 'triangle',
+      bodyStartHz: 210,
+      bodyEndHz: 115,
+      bodyDecay: 0.085,
+      bodyAmp: 0.48,
+      noiseHpf: 1400,
+      noisePeakHz: 2800,
+      noisePeakGain: 2.5,
+      noiseDecay: 0.11,
+      noiseAmp: 0.44,
+      clapLayer: false,
+    },
+    'tight-edm': {
+      oscType: 'sine',
+      bodyStartHz: 255,
+      bodyEndHz: 135,
+      bodyDecay: 0.055,
+      bodyAmp: 0.52,
+      noiseHpf: 2400,
+      noisePeakHz: 4800,
+      noisePeakGain: 4.0,
+      noiseDecay: 0.072,
+      noiseAmp: 0.46,
+      clapLayer: false,
+    },
+    'clap-snare': {
+      oscType: 'triangle',
+      bodyStartHz: 190,
+      bodyEndHz: 110,
+      bodyDecay: 0.05,
+      bodyAmp: 0.28,
+      noiseHpf: 1100,
+      noisePeakHz: 1850,
+      noisePeakGain: 5.5,
+      noiseDecay: 0.15,
+      noiseAmp: 0.5,
+      clapLayer: true,
+    },
+    'hard-fc': {
+      oscType: 'sawtooth',
+      bodyStartHz: 265,
+      bodyEndHz: 120,
+      bodyDecay: 0.095,
+      bodyAmp: 0.52,
+      bodyLpfHz: 1900,
+      noiseHpf: 1800,
+      noisePeakHz: 3600,
+      noisePeakGain: 6.5,
+      noiseDecay: 0.135,
+      noiseAmp: 0.52,
+      clapLayer: false,
+    },
+  };
+
+  const cfg = presetCfg[preset];
 
   for (const beat of hitBeats) {
     if (beat < startBeat || beat >= endBeat) continue;
     const when = baseTime + (beat - startBeat) * secPerBeat;
-    const prog = Math.max(0, Math.min(1, (beat - evStart) / Math.max(0.25, ev.durationBeats)));
-    const amp = vol * (0.35 + 0.65 * prog);
-    const pitchFactor = Math.pow(2, (pitchRise * prog) / 12);
+    const prog = Math.max(
+      0,
+      Math.min(1, (beat - evStart) / Math.max(0.25, ev.durationBeats))
+    );
 
-    // ボディ
+    // Buildup時のみ音量・ピッチ・明るさを上昇させ、それ以外は一定にする
+    const isBuildup = mode === 'buildup';
+    const amp = isBuildup ? vol * (0.35 + 0.65 * prog) : vol * 0.92;
+    const pitchFactor = isBuildup
+      ? Math.pow(2, (pitchRise * prog) / 12)
+      : Math.pow(2, fixedPitchSt / 12);
+
+    const bodyDecaySec = Math.max(0.025, cfg.bodyDecay * decayMul);
+    const noiseDecaySec = Math.max(0.03, cfg.noiseDecay * decayMul);
+
+    // ボディ（胴鳴り）
     const osc = ctx.createOscillator();
-    osc.type = 'triangle';
-    osc.frequency.setValueAtTime(210 * pitchFactor, when);
-    osc.frequency.exponentialRampToValueAtTime(115 * pitchFactor, when + 0.075);
+    osc.type = cfg.oscType;
+    osc.frequency.setValueAtTime(cfg.bodyStartHz * pitchFactor, when);
+    osc.frequency.exponentialRampToValueAtTime(
+      Math.max(40, cfg.bodyEndHz * pitchFactor),
+      when + Math.min(0.085, bodyDecaySec * 0.85)
+    );
 
     const oscGain = ctx.createGain();
-    oscGain.gain.setValueAtTime(amp * 0.48, when);
-    oscGain.gain.exponentialRampToValueAtTime(0.0001, when + 0.085);
+    oscGain.gain.setValueAtTime(Math.max(0.0001, amp * cfg.bodyAmp), when);
+    oscGain.gain.exponentialRampToValueAtTime(0.0001, when + bodyDecaySec);
 
-    osc.connect(oscGain);
+    if (cfg.bodyLpfHz) {
+      const bodyLpf = ctx.createBiquadFilter();
+      bodyLpf.type = 'lowpass';
+      bodyLpf.frequency.value = cfg.bodyLpfHz;
+      osc.connect(bodyLpf);
+      bodyLpf.connect(oscGain);
+    } else {
+      osc.connect(oscGain);
+    }
     oscGain.connect(dest);
     osc.start(when);
-    osc.stop(when + 0.09);
+    osc.stop(when + bodyDecaySec + 0.01);
     sources.push(osc);
 
     // スナッピーノイズ
     const noise = ctx.createBufferSource();
     noise.buffer = getNoiseBuffer(ctx);
+
     const hpf = ctx.createBiquadFilter();
     hpf.type = 'highpass';
-    hpf.frequency.value = 1400 + prog * 1200;
+    hpf.frequency.value = cfg.noiseHpf + (isBuildup ? prog * 1200 : 0);
+
+    const peak = ctx.createBiquadFilter();
+    peak.type = 'peaking';
+    peak.frequency.value = cfg.noisePeakHz;
+    peak.Q.value = 1.4;
+    peak.gain.value = cfg.noisePeakGain;
 
     const nGain = ctx.createGain();
-    nGain.gain.setValueAtTime(amp * 0.42, when);
-    nGain.gain.exponentialRampToValueAtTime(0.0001, when + 0.095);
+    const nPeak = Math.max(0.0001, amp * cfg.noiseAmp);
+    if (cfg.clapLayer) {
+      // クラップ風の3連フラムアタック＋テール
+      nGain.gain.setValueAtTime(nPeak * 0.85, when);
+      nGain.gain.exponentialRampToValueAtTime(nPeak * 0.12, when + 0.01);
+      nGain.gain.setValueAtTime(nPeak * 0.9, when + 0.011);
+      nGain.gain.exponentialRampToValueAtTime(nPeak * 0.14, when + 0.021);
+      nGain.gain.setValueAtTime(nPeak, when + 0.022);
+      nGain.gain.exponentialRampToValueAtTime(0.0001, when + 0.022 + noiseDecaySec);
+    } else {
+      nGain.gain.setValueAtTime(nPeak, when);
+      nGain.gain.exponentialRampToValueAtTime(0.0001, when + noiseDecaySec);
+    }
 
     noise.connect(hpf);
-    hpf.connect(nGain);
+    hpf.connect(peak);
+    peak.connect(nGain);
     nGain.connect(dest);
-    noise.start(when, Math.random() * 2);
-    noise.stop(when + 0.1);
+    noise.start(when, (beat * 0.53) % 2.8);
+    noise.stop(when + (cfg.clapLayer ? 0.025 : 0) + noiseDecaySec + 0.015);
     sources.push(noise);
   }
 }
@@ -826,6 +1116,9 @@ export function previewSingleChord(
 /**
  * Builtinイベント全体のスケジューリング（リアルタイム再生・WAV書き出し共通）
  */
+/**
+ * Builtinイベント全体のスケジューリング（リアルタイム再生・WAV書き出し共通）
+ */
 export function scheduleBuiltinEvents(
   ctx: BaseAudioContext,
   events: BuiltinEvent[],
@@ -834,7 +1127,8 @@ export function scheduleBuiltinEvents(
   options: ScheduleOptions,
   sources: AudioScheduledSourceNode[],
   laneVolumes?: Partial<Record<BuiltinEventType, number>>,
-  laneMuted?: Partial<Record<BuiltinEventType, boolean>>
+  laneMuted?: Partial<Record<BuiltinEventType, boolean>>,
+  laneDestinations?: Partial<Record<BuiltinEventType, AudioNode>>
 ): void {
   const secPerBeat = 60 / bpm;
 
@@ -842,25 +1136,26 @@ export function scheduleBuiltinEvents(
     if (laneMuted?.[ev.type]) continue;
     const gainMul = laneVolumes?.[ev.type] ?? 1.0;
     if (gainMul <= 0.001) continue;
+    const evDest = laneDestinations?.[ev.type] ?? destination;
 
     switch (ev.type) {
       case 'riser-noise':
-        scheduleRiserNoise(ctx, ev, destination, secPerBeat, options, sources, gainMul);
+        scheduleRiserNoise(ctx, ev, evDest, secPerBeat, options, sources, gainMul);
         break;
       case 'impact':
-        scheduleImpact(ctx, ev, destination, secPerBeat, options, sources, gainMul);
+        scheduleImpact(ctx, ev, evDest, secPerBeat, options, sources, gainMul);
         break;
       case 'snare-buildup':
-        scheduleSnareBuildup(ctx, ev, destination, secPerBeat, options, sources, gainMul);
+        scheduleSnareBuildup(ctx, ev, evDest, secPerBeat, options, sources, gainMul);
         break;
       case 'offbeat-hat':
-        scheduleOffbeatHat(ctx, ev, destination, secPerBeat, options, sources, gainMul);
+        scheduleOffbeatHat(ctx, ev, evDest, secPerBeat, options, sources, gainMul);
         break;
       case 'supersaw-chords':
         scheduleSupersawChords(
           ctx,
           ev,
-          destination,
+          evDest,
           secPerBeat,
           options,
           sources,
